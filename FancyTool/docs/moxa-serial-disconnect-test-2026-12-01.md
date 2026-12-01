@@ -51,3 +51,9 @@ dotnet publish FancyTool/FancyToolAva.csproj -c Release -f net11.0-windows10.0.1
 | 诊断 NuGet 包 | `EBB356E88D666198BDE1E617B552770A95B79687925F31F1ED854CC178BC69B4` |
 
 已检查两个 IL 分支分别越过各自的 `Flush`。使用诊断 DLL 的 Windows x64 .NET 11 NativeAOT 探针实际运行得到 `default=False, on=True, off=False`。这一探针验证开关与 NativeAOT 兼容性，真实 NPort 上的断开和重开以现场记录为准。
+
+## 测试包验收
+
+验收使用 Windows x64 NativeAOT ZIP 解压后的程序，连接本机 VSerial 的 COM1 ↔ COM2，参数为 9600、8N1。启动器模式通过文本和 HEX 双向收发，活动定时发送在断开后停止，并连续 5 次由另一个进程独占重开 COM1；窗口随后正常退出。直接打开 EXE 的默认排空模式通过双向收发、独占重开和正常退出。日志分别证实两次运行的 discard 模式为 True 和 False。
+
+本次验收未复现现场 MOXA 驱动卡住的环境。原始输出在交付工作区的 MoxaDebug/obj/LittleFancy-Moxa-Verification 下，分别为 discard-mode.txt、default-mode.txt 及两轮各自的关闭阶段日志。
