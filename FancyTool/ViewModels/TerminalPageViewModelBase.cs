@@ -58,6 +58,8 @@ namespace FancyToolAva.ViewModels
         /// <summary>关闭会话并释放它占用的资源，最后把它移出 <see cref="Sessions"/>。</summary>
         protected abstract void RemoveSession(TSession session);
 
+        protected virtual Task<bool> PrepareToRemoveSessionAsync(TSession session) => Task.FromResult(true);
+
         /// <summary>同步下拉末尾的"新建"项：会话项在前，新建项在后。</summary>
         protected abstract void SyncAddItems();
 
@@ -376,13 +378,17 @@ namespace FancyToolAva.ViewModels
         }
 
         [RelayCommand(CanExecute = nameof(CanCloseSession))]
-        private void CloseSession()
+        private async Task CloseSessionAsync()
         {
             var session = CurrentSession;
             if (session is null) return;
             if (!CanCloseSession) return;
 
+            if (!await PrepareToRemoveSessionAsync(session)) return;
+
+            var selected = CurrentSession;
             int index = Sessions.IndexOf(session);
+            if (index < 0) return;
             RemoveSession(session);
             SyncChoiceItems();
 
@@ -393,7 +399,9 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
-            CurrentSession = Sessions[Math.Clamp(index, 0, Sessions.Count - 1)];
+            CurrentSession = selected is not null && !ReferenceEquals(selected, session) && Sessions.Contains(selected)
+                ? selected
+                : Sessions[Math.Clamp(index, 0, Sessions.Count - 1)];
             SelectChoice(CurrentSession, reassert: true);
         }
 

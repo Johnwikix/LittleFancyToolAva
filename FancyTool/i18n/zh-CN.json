@@ -788,6 +788,12 @@
   "ServiceStatus": {
     "Serial_Connected": "已连接 {0} ({1},{2},{3},{4})",
     "Serial_Disconnected": "已断开",
+    "Serial_Closing": "正在关闭 {0}",
+    "Serial_ClosePurging": "正在中止 {0} 的读写并清空队列",
+    "Serial_CloseReleasing": "正在释放 {0} 的系统句柄",
+    "Serial_CloseWaitingForWrites": "正在等待 {0} 的在途写入结束",
+    "Serial_PortReserved": "{0} 正在打开、关闭或尚未释放",
+    "Serial_CloseUnconfirmed": "未能确认 {0} 的系统句柄已释放",
     "Serial_Closed": "已断开",
     "Serial_NotOpen": "串口未打开",
     "Serial_HexInvalid": "HEX 输入包含非法字符或为空",

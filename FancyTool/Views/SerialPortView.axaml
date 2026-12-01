@@ -81,11 +81,11 @@
                                 <Button Command="{Binding CurrentSession.ConnectCommand}"
                                         Classes="Primary"
                                         Content="{lan:I18n Serial.Button_Connect}"
-                                        IsEnabled="{Binding CurrentSession.IsConnected, Converter={StaticResource Inv}}" />
+                                        IsEnabled="{Binding CurrentSession.CanConnect}" />
                                 <Button Command="{Binding CurrentSession.DisconnectCommand}"
                                         Classes="Danger"
                                         Content="{lan:I18n Serial.Button_Disconnect}"
-                                        IsEnabled="{Binding CurrentSession.IsConnected}" />
+                                        IsEnabled="{Binding CurrentSession.CanDisconnect}" />
 	                            <Button Grid.Column="1"
 			                            Command="{Binding CloseSessionCommand}"
                                             IsEnabled="{Binding CanCloseSession}"

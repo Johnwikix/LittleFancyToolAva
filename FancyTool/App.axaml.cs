@@ -80,6 +80,36 @@ namespace FancyToolAva
                     DataContext = _serviceProvider.GetRequiredService<MainWindowViewModel>(),
                 };
                 desktop.MainWindow = window;
+                var serialHub = _serviceProvider.GetRequiredService<ISerialPortHub>();
+                bool waitingForSerialClose = false;
+                bool allowWindowClose = false;
+                window.Closing += async (_, args) =>
+                {
+                    if (args.Cancel || allowWindowClose || (!waitingForSerialClose && !serialHub.Sessions.Any(session => session.HasPort))) return;
+
+                    args.Cancel = true;
+                    if (waitingForSerialClose) return;
+                    waitingForSerialClose = true;
+                    var content = window.Content as Control;
+                    bool wasEnabled = content?.IsEnabled ?? false;
+                    if (content is not null) content.IsEnabled = false;
+                    await Task.Yield();
+                    try
+                    {
+                        await serialHub.DisconnectAllAsync();
+                        allowWindowClose = true;
+                        window.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(ex, "Window close deferred because a serial port did not release");
+                    }
+                    finally
+                    {
+                        waitingForSerialClose = false;
+                        if (content is not null) content.IsEnabled = wasEnabled;
+                    }
+                };
                 var mainViewModel = (MainWindowViewModel)window.DataContext;
                 mainViewModel.WorkspaceRevoked += () => LicenseSessionRestarter.Restart(() =>
                 {

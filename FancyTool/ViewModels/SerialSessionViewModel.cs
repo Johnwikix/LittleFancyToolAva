@@ -47,7 +47,22 @@ namespace FancyToolAva.ViewModels
             _session.ConnectionStateChanged += OnConnectionStateChanged;
         }
 
-        public override bool IsActive => IsConnected;
+        public override bool IsActive => IsConnected && !IsDisconnecting;
+
+        public bool IsDisconnecting
+        {
+            get;
+            private set
+            {
+                if (!SetProperty(ref field, value)) return;
+                OnPropertyChanged(nameof(IsActive));
+                RefreshConnectionCommands();
+            }
+        }
+
+        public bool CanConnect => !IsDisconnecting && !IsConnected && !_session.HasPort && ConnectionStatus != ConnectionStatus.Connecting;
+
+        public bool CanDisconnect => !IsDisconnecting && _session.HasPort && ConnectionStatus != ConnectionStatus.Connecting;
 
         public override string DisplayName => string.IsNullOrWhiteSpace(Alias) ? SelectedPort : Alias;
 
@@ -250,10 +265,12 @@ namespace FancyToolAva.ViewModels
                 switch (e.Type)
                 {
                     case ConnectionEventType.Connected:
+                        if (IsDisconnecting || !_session.IsOpen) break;
                         IsConnected = true;
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Disconnected:
+                        if (_session.HasPort) break;
                         IsConnected = false;
                         IsPolling = false;
                         CancelPolling();
@@ -298,11 +315,21 @@ namespace FancyToolAva.ViewModels
                 StopElapsed();
                 CancelPolling();
             }
+            RefreshConnectionCommands();
         }
 
-        [RelayCommand]
+        private void RefreshConnectionCommands()
+        {
+            OnPropertyChanged(nameof(CanConnect));
+            OnPropertyChanged(nameof(CanDisconnect));
+            ConnectCommand.NotifyCanExecuteChanged();
+            DisconnectCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(CanConnect))]
         private async Task Connect()
         {
+            if (!CanConnect) return;
             if (string.IsNullOrEmpty(SelectedPort))
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Serial.Msg_PortNotSelected"));
@@ -335,11 +362,16 @@ namespace FancyToolAva.ViewModels
                 };
 
                 ConnectionStatus = ConnectionStatus.Connecting;
+                RefreshConnectionCommands();
                 await _session.OpenAsync(SelectedPort, baudRate, parity, dataBits, stopBits, cts.Token);
                 IsConnected = _session.IsOpen;
                 if (IsConnected)
                 {
                     Log.Append(LogKind.System, LocalizationRegistry.Get("Serial.Status_RealtimeConnected", SelectedPort, baudRate));
+                }
+                else
+                {
+                    ConnectionStatus = ConnectionStatus.Error;
                 }
             }
             catch (OperationCanceledException)
@@ -358,20 +390,48 @@ namespace FancyToolAva.ViewModels
                 Log.Append(LogKind.Error, errMsg);
                 RaiseFault(errMsg);
             }
+            finally
+            {
+                RefreshConnectionCommands();
+            }
         }
 
-        [RelayCommand]
-        private void Disconnect()
+        [RelayCommand(CanExecute = nameof(CanDisconnect))]
+        private async Task Disconnect()
         {
-            CancelPolling();
-            _session.Close();
-            IsConnected = _session.IsOpen;
-            IsPolling = false;
+            if (CanDisconnect) await ClosePortAsync();
+        }
+
+        internal async Task<bool> ClosePortAsync()
+        {
+            if (IsDisconnecting) return false;
+            IsDisconnecting = true;
+            try
+            {
+                CancelPolling();
+                IsPolling = false;
+                await _session.CloseAsync();
+                IsConnected = false;
+                return true;
+            }
+            catch (Exception error)
+            {
+                IsConnected = false;
+                ConnectionStatus = ConnectionStatus.Error;
+                var message = LocalizationRegistry.Get("ServiceStatus.Serial_CloseError", error.Message);
+                Log.Enqueue(LogKind.Error, message);
+                RaiseFault(message);
+                return false;
+            }
+            finally
+            {
+                IsDisconnecting = false;
+            }
         }
 
         public override async Task SendManualAsync()
         {
-            if (string.IsNullOrEmpty(SendText)) return;
+            if (!IsActive || string.IsNullOrEmpty(SendText)) return;
             string encoding = Encodings[Math.Clamp(EncodingIndex, 0, Encodings.Length - 1)];
             try
             {

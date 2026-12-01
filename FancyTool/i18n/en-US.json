@@ -790,6 +790,12 @@
   "ServiceStatus": {
     "Serial_Connected": "Connected {0} ({1},{2},{3},{4})",
     "Serial_Disconnected": "Disconnected",
+    "Serial_Closing": "Closing {0}",
+    "Serial_ClosePurging": "Canceling I/O and clearing the queues for {0}",
+    "Serial_CloseReleasing": "Releasing the system handle for {0}",
+    "Serial_CloseWaitingForWrites": "Waiting for outstanding writes to finish on {0}",
+    "Serial_PortReserved": "{0} is opening, closing, or still held",
+    "Serial_CloseUnconfirmed": "Could not confirm release of the system handle for {0}",
     "Serial_Closed": "Closed",
     "Serial_NotOpen": "Serial port not open",
     "Serial_HexInvalid": "HEX input contains invalid characters or is empty",

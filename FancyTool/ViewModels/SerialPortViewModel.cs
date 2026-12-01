@@ -144,6 +144,8 @@ namespace FancyToolAva.ViewModels
             SelectChoice(CurrentSession, reassert: true);
         }
 
+        protected override Task<bool> PrepareToRemoveSessionAsync(SerialSessionViewModel session) => session.ClosePortAsync();
+
         protected override void RemoveSession(SerialSessionViewModel session)
         {
             DetachSession(session);

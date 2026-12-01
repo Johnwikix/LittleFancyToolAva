@@ -4,7 +4,7 @@ using Microsoft.Extensions.Logging;
 namespace FancyToolAva.Services
 {
     /// <summary>
-    /// 单例 Hub：所有串口会话都由它创建与释放，页面关闭会话时端口句柄立即归还。
+    /// 单例 Hub，统一创建会话并在关闭完成后释放会话。
     /// </summary>
     public sealed class SerialPortHub : ISerialPortHub
     {
@@ -46,16 +46,16 @@ namespace FancyToolAva.Services
 
         public void ReleaseSession(ISerialPortService session)
         {
-            lock (_gate)
-            {
-                _sessions.Remove(session);
-            }
             try
             {
                 session.Close();
                 if (session is IDisposable disposable)
                 {
                     disposable.Dispose();
+                }
+                lock (_gate)
+                {
+                    _sessions.Remove(session);
                 }
             }
             catch (Exception ex)
@@ -64,25 +64,14 @@ namespace FancyToolAva.Services
             }
         }
 
-        public async Task DisconnectAllAsync()
+        public Task DisconnectAllAsync()
         {
             ISerialPortService[] snapshot;
             lock (_gate)
             {
                 snapshot = _sessions.ToArray();
             }
-            foreach (var session in snapshot)
-            {
-                try
-                {
-                    session.Close();
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Disconnect serial session failed");
-                }
-            }
-            await Task.CompletedTask;
+            return Task.WhenAll(snapshot.Select(session => session.CloseAsync()));
         }
 
         public void RaiseStatus(string message)

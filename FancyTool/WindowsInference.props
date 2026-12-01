@@ -4,4 +4,13 @@
     <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.18362.0</SupportedOSPlatformVersion>
   </PropertyGroup>
+  <PropertyGroup>
+    <FancyToolSerialPortPackageVersion>10.0.11</FancyToolSerialPortPackageVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0' and '$(FancyToolMoxaCloseTest)' == 'true'">
+    <!-- 现场诊断包使用应用私有 System.IO.Ports，行为仍由单进程开关控制。 -->
+    <FancyToolSerialPortPackageVersion>[10.0.11-fancytool-noflush.1]</FancyToolSerialPortPackageVersion>
+    <DefineConstants>$(DefineConstants);FANCYTOOL_MOXA_CLOSE_TEST</DefineConstants>
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory)..\private-packages</RestoreAdditionalProjectSources>
+  </PropertyGroup>
 </Project>
