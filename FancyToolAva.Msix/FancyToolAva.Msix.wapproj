@@ -141,6 +141,22 @@
                           CopyToTargetPath="$([System.String]::Copy('%(_RebasedCliFiles.CopyToTargetPath)').Replace('\FancyToolAva\cli\', '\cli\'))" />
     </ItemGroup>
   </Target>
+  <!-- VS 增量部署可能跳过源文件未变、但已从 AppX 丢失的负载。
+       用同一份打包负载补齐已有布局，让 VS 继续处理更新、清理和注册。 -->
+  <Target Name="RestoreMissingDevelopmentLayoutFiles"
+          AfterTargets="_GenerateAppxPackageRecipe"
+          Condition="'$(BuildingInsideVisualStudio)' == 'true' and
+                     '$(DesignTimeBuild)' != 'true' and
+                     '$(_IsGeneratingAppxPackage)' != 'true' and
+                     Exists('$(LayoutDir)\$(DeploymentRecipeTargetPath)')">
+    <ItemGroup>
+      <_MissingDevelopmentLayoutFile Include="@(AppxPackagePayload)"
+                                     Condition="'%(AppxPackagePayload.TargetPath)' != '' and
+                                                !Exists('$(LayoutDir)\%(AppxPackagePayload.TargetPath)')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_MissingDevelopmentLayoutFile)"
+          DestinationFiles="@(_MissingDevelopmentLayoutFile->'$(LayoutDir)\%(TargetPath)')" />
+  </Target>
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.7705" PrivateAssets="all" />
   </ItemGroup>

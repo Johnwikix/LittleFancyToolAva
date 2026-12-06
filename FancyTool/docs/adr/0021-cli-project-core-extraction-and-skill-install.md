@@ -162,9 +162,28 @@ FFmpeg 相关代码整体搬进 Core，因此重跑全矩阵确认迁移没有�
   - 原始数据与命令记录：`.qa/cli-e2e-2026-11-04/measurements.json`。显式 `--sr-backend` / `--interpolation-backend` 覆盖组合未测（沿用 ADR 0008 的产品默认 auto）。
 - **歌词提取功能整体移除**（用户决策，本地模型效果不达预期且不再需要）：命令目录变为 18 组 / 56 条，详见 [ADR 0022](0022-remove-lyrics-extraction.md)。下文「未实测」清单中的歌词项由此关闭。
 
+### 2026-12-06 补充（四）：在 SDK 收集发布输出前发布 CLI
+
+.NET SDK 11.0.100 的 `Publish` 会执行 `PublishItemsOutputGroup`。干净构建时，该输出组在 `PublishCliForMsix` 执行前已生成，DesktopBridge 后续直接复用结果，导致清单引用的 `cli\fancy-tool.exe` 缺失（`APPX0703`）。已有发布目录可能掩盖问题，因为提前存在的 CLI 文件会被原有钩子纳入输出组。
+
+`PublishCliForMsix` 现在挂在 `PublishItemsOutputGroup` 之前，发布 CLI 后立即把文件加入输出组，使 SDK 首次返回的清单就包含 CLI。选择在入口工程的输出组补齐负载，可继续使用 DesktopBridge 自身的清单生成、包根路径重定位和 IDE 构建输出组。
+
+在 Windows 11 x64、VS MSBuild 18.10.1 和 .NET SDK 11.0.100 上，从没有构建中间产物和发布目录的独立副本验证。通过 Visual Studio 安装目录中的 `MSBuild.exe` 运行以下命令：
+
+```powershell
+MSBuild.exe FancyToolAva.Msix/FancyToolAva.Msix.wapproj -restore -m:1 `
+  -p:Configuration=Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=true `
+  -p:AppxBundle=Never -p:UapAppxPackageBuildMode=StoreAndSideload
+MSBuild.exe FancyToolAva.Msix/FancyToolAva.Msix.wapproj -restore -m:1 `
+  -p:Configuration=Release -p:Platform=x64 -p:BuildingInsideVisualStudio=true `
+  -p:GenerateAppxPackageOnBuild=false
+```
+
+侧载 MSIX、商店上传包内的 MSIX 以及 VS 部署清单均包含 250 个 CLI 文件。正式打包命令省略 `-p:AppxBundle=Never` 后，默认生成的侧载与上传 MSIXBundle 内的 x64 应用包也各包含 250 个 CLI 文件。解包后的 `cli\fancy-tool.exe --version`、`--help --lang en` 和 `skill print --lang en` 均退出 0。已注册的开发包通过 PATH 上的 `fancy-tool.exe` 验证 `--version` 和 `--help`。原始目标时序、构建日志和实测结果见 [.qa/msix-cli-2026-12-06](../../../.qa/msix-cli-2026-12-06/) 下的 `baseline-target-order.txt`、`real-package.log`、`real-ide.log`、`real-bundle.log`、`verification.json`、`alias-verification.json` 和 `bundle-verification.json`。
+
 ## 已知限制与未验证项
 
-- **未做**：真机 MSIX 安装后的 `fancy-tool` 别名调用（wapproj 真实打包已于 2026-11-03 在 VS 18 Community MSBuild 下通过并校验包内清单与负载一致，但包未安装到系统）；Inno 安装/卸载后 `HKCU\Environment\Path` 的实际增删（只做到编译与逻辑审查）；Linux `.deb` 尚未打包 CLI（`publish-linux-deb.ps1` 未接入，需要单独决定 `.deb` 的 `cli` 落点与 `/usr/bin` 链接）。
+- 本次新生成的 MSIX 通过解包运行验证，执行别名使用当前注册的开发包验证。Inno 安装与卸载后的 `HKCU\Environment\Path` 增删仅完成编译和逻辑审查。Linux `.deb` 的 CLI 安装路径与 `/usr/bin` 链接待定。
 - **未实测**：视频超分 / 插帧（`video transcode --sr` / `--interpolate`）与歌词提取的 CLI 端到端运行——本机模型目录只有四款图片超分模型，VideoSr / RIFE / 歌词模型均未安装（`models list` 全部 `[ ]`），跑真实推理需要先下载数 GB 模型；命令与参数映射已接通并复用 GUI 同一服务，结论只到「代码路径存在」。图片超分已实测，见上。→ 2026-11-04 更新：视频超分 / 插帧已实测通过、歌词功能已移除，见补充（三）与 ADR 0022。
 - 首次启动对话框的次按钮（技能 + `AGENTS.md`）未在 UI 上点选验证：lvt 合成按键的 Tab 顺序落在主按钮；该分支经 CLI `skill install --target both` 覆盖。
 - `AGENTS.md` 托管块只保证不覆盖用户内容，不保证与其他工具的同名托管块兼容。

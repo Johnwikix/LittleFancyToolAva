@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2026-12-06（修复 MSIX 干净打包缺少 CLI）
+
+- 在 .NET SDK 收集发布输出组前发布 `fancy-tool` 并加入包负载，修复干净构建时 `cli\fancy-tool.exe` 缺失触发的 `APPX0703`。
+- Release/x64 侧载包、商店上传包、默认 MSIXBundle 和 VS 部署清单均含完整 CLI。解包后验证 `--help`、`--version` 和 `skill print`，并复核现有开发包的执行别名。复现命令和证据见 [ADR 0021](adr/0021-cli-project-core-extraction-and-skill-install.md#2026-12-06-补充四在-sdk-收集发布输出前发布-cli)。
+
+## 2026-12-06（修复 VS 部署的 MSIX 启动崩溃）
+
+- VS 本地部署沿用已有 `AppX` 布局时，打包工程按部署负载补齐缺失文件。此次恢复了包括 `Serilog.dll` 在内的 100 个清单文件。
+- Windows 11 上用原注册入口连续启动三次，均显示主窗口并正常退出，未新增 .NET Runtime 1026 或 Application Error 1000 事件。复现命令和证据见 [ADR 0009](adr/0009-msix-entry-point-output-metadata.md#2026-12-06-补充恢复-vs-本地部署布局的缺件)。
+
 ## 2026-11-27（修复：TCP / UDP 连续"新建会话"从第二次起无效）
 
 - **现象**：在下拉里选"新建会话"，第一路能建出来并自动选中；紧接着再选一次，收起框显示"新建会话"，但不创建会话，页面仍停在上一路（地址 / 端口输入框与聚合"运行中 0 / 2 会话"都不变），之后每次都无效；切到别的会话再切回来又能建一次。TCP、UDP 都如此。

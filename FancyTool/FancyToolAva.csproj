@@ -190,28 +190,23 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>
-  <!-- MSIX 包内同时携带 CLI：DesktopBridge 只收集入口工程的发布目录，
-       因此在 GUI 发布完成后把自包含 CLI 发布到 <PublishDir>\cli，
-       供 Package.appxmanifest 的 fancy-tool.exe 执行别名使用。 -->
-  <Target Name="PublishCliForMsix" AfterTargets="Publish"
+  <!-- .NET 11 在 Publish 返回前就收集并缓存 PublishItemsOutputGroup。
+       提前发布 CLI 并纳入输出组，确保 DesktopBridge 在干净构建中也能按
+       Package.appxmanifest 的 cli\fancy-tool.exe 路径收集完整负载。 -->
+  <Target Name="PublishCliForMsix" BeforeTargets="PublishItemsOutputGroup"
           Condition="'$(FancyToolMsixBuild)' == 'true' and '$(DesignTimeBuild)' != 'true'">
-    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\FancyTool.Cli\FancyTool.Cli.csproj&quot; -c $(Configuration) -f $(TargetFramework) -r win-x64 --self-contained true -p:PublishAot=false -p:FancyToolMsixBuild=true -o &quot;$(PublishDir)cli&quot;" />
-  </Target>
-
-  <!-- DesktopBridge 的包负载不是枚举发布目录，而是消费入口工程
-       DesktopBridgePublishItemsOutputGroup 的项清单（源自 ResolvedFileToPublish）；
-       PublishCliForMsix 用外部 dotnet 进程写入 <PublishDir>\cli 的文件天然不在清单中，
-       清单引用 cli\fancy-tool.exe 时会报 APPX0703。这里在输出组收集阶段显式补齐，
-       RelativePath 即包内路径，需与 Package.appxmanifest 的 Executable 值（cli\ 前缀）一致。 -->
-  <Target Name="AddCliToDesktopBridgePublishItems" AfterTargets="PublishItemsOutputGroup"
-          Condition="'$(FancyToolMsixBuild)' == 'true' and Exists('$(PublishDir)cli')">
+    <PropertyGroup>
+      <_MsixCliPublishDir>$([System.IO.Path]::Combine('$(PublishDir)', 'cli'))</_MsixCliPublishDir>
+    </PropertyGroup>
+    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\FancyTool.Cli\FancyTool.Cli.csproj&quot; -c $(Configuration) -f $(TargetFramework) -r win-x64 --self-contained true -p:PublishAot=false -p:FancyToolMsixBuild=true -o &quot;$(_MsixCliPublishDir)&quot;" />
     <ItemGroup>
       <!-- 先在临时项上完成通配（生成 RecursiveDir 等通配元数据），再投影进输出组；
            直接在输出组项里写 %(RecursiveDir) 会触发 MSB4120 自引用，元数据被既有项交叉污染。 -->
-      <_CliPublishPayload Include="$(PublishDir)cli\**\*.*" />
+      <_CliPublishPayload Include="$(_MsixCliPublishDir)\**\*" />
       <PublishItemsOutputGroupOutputs Include="@(_CliPublishPayload)">
         <OutputPath>%(_CliPublishPayload.Identity)</OutputPath>
         <RelativePath>cli\%(_CliPublishPayload.RecursiveDir)%(_CliPublishPayload.Filename)%(_CliPublishPayload.Extension)</RelativePath>
+        <OutputGroup>PublishItemsOutputGroup</OutputGroup>
       </PublishItemsOutputGroupOutputs>
     </ItemGroup>
   </Target>
