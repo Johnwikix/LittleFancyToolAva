@@ -98,6 +98,10 @@
 - 验证：GUI Debug / CLI Debug / Linux 交叉 Release（`net11.0/linux-x64`）/ 7 个烟测工程均 0 错误；GUI 与 CLI 0 警告，FfmpegSmokeTest 3 个既有 CS0618。Windows NativeAOT Release 发布成功（`FancyToolAva.exe` 99 MB，产物 `.qa/net11-aot-2026-11-11/`），仅既有 SATORI002 与 FluentAvalonia / DataGrid trim 告警。AOT 产物限时启动 15s 持续运行（exit 124），日志无 `precompiled XAML` / Fatal，未复现 ADR 0007 记录的 .NET 11 RC XAML 缺失问题。CLI 自包含发布成功（72 KB apphost），`fancy-tool.exe --help` 退出码 0、命令目录正常渲染。
 - 未实测：GUI 窗口渲染与交互、MSIX / `.deb` / Inno 安装包、`publish-win.ps1` 脚本整体串联执行（GUI AOT 与 CLI 发布已分别验证）、Linux 真机运行、Windows ML / GPU 推理、FFmpeg 全矩阵烟测的实际执行（仅编译通过）。
 
+## 2026-11-28（测试产物清理约定）
+
+- AGENTS.md 补充测试目录隔离、证据留存和任务结束前清理可重建产物的要求，适用于测试通过、失败和取消。
+
 ## 2026-11-04（移除歌词提取功能 · 视频超分/插帧 CLI 实测）
 
 - **整体移除歌词提取功能**（用户决策：本地模型效果不达预期且不再需要；GUI 入口自 2026-10-01 起已关闭，CLI 却仍暴露该命令，两侧行为不一致）：删除 `LyricsExtractionView/ViewModel`、`FancyTool.Core/Services/Lyrics/`（10 文件）、`LyricsModels.cs`、CLI `lyrics extract/export`、`models install --lyrics/--lyrics-high`、`Resources/LyricsModels/`（Qwen3 清单）、`_tools/LyricsSmokeTest`、**`External/Lyricify.Lyrics.Helper`（约 100 文件，唯一使用方即歌词功能）** 与 `NOTICE-Lyrics.txt`；同步清理 GUI 服务注册/导航/磁贴、CLI 分发与 CommandCatalog 渲染（**19 组/58 条 → 18 组/56 条**）、i18n 双语约 70 键、Core/Ava csproj 与 slnx 的 Lyricify 引用及许可拷贝（SharpZipLib 随之消失）。决策与范围见 ADR 0022。
