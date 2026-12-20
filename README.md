@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/主题-FluentAvalonia-blue" alt="FluentAvalonia">
     <img src="https://img.shields.io/badge/.NET-10.0-purple" alt=".NET 10">
     <img src="https://img.shields.io/badge/平台-Windows-blue" alt="Windows">
-    <img src="https://img.shields.io/badge/许可证-MIT-blue" alt="License">
+    <img src="https://img.shields.io/badge/许可证-MITNC--1.0-red" alt="License">
     <a href="#"><img src="https://img.shields.io/badge/⭐-Star%20%E6%95%B0-TODO-lightgrey" alt="Stars"></a>
     <a href="#"><img src="https://img.shields.io/badge/⬇-Downloads-TODO-lightgrey" alt="Downloads"></a>
   </div>
@@ -169,9 +169,7 @@ dotnet publish -c Release -p:PublishProfile=FolderProfile
 
 ## 📄 许可证
 
-本项目基于 [MIT 许可证](LICENSE) 授权。
-
-> 仓库中尚未包含 `LICENSE` 文件，请补入标准 MIT 许可证文本（项目根目录，作者 / 年份占位即可）。
+本项目基于 [MITNC-1.0 许可证](LICENSE) 授权。
 
 ## 📬 联系方式
 
