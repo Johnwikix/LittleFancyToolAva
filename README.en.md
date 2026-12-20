@@ -20,7 +20,7 @@
     <img src="https://img.shields.io/badge/Theme-FluentAvalonia-blue" alt="FluentAvalonia">
     <img src="https://img.shields.io/badge/.NET-10.0-purple" alt=".NET 10">
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue" alt="Platform">
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
+    <img src="https://img.shields.io/badge/License-MITNC--1.0-red" alt="License">
   </div>
 
   <div>
@@ -182,7 +182,7 @@ dotnet run -c Debug
 
 ## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MITNC-1.0 License](LICENSE).
 
 ## 📬 Contact
 
