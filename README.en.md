@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/Theme-FluentAvalonia-blue" alt="FluentAvalonia">
     <img src="https://img.shields.io/badge/.NET-10.0-purple" alt=".NET 10">
     <img src="https://img.shields.io/badge/Platform-Windows-blue" alt="Windows">
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
+    <img src="https://img.shields.io/badge/License-MITNC--1.0-red" alt="License">
     <a href="#"><img src="https://img.shields.io/badge/⭐-Stars-TODO-lightgrey" alt="Stars"></a>
     <a href="#"><img src="https://img.shields.io/badge/⬇-Downloads-TODO-lightgrey" alt="Downloads"></a>
   </div>
@@ -169,7 +169,7 @@ Issues and Pull Requests are welcome.
 
 ## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MITNC-1.0 License](LICENSE).
 
 ## 📬 Contact
 
