@@ -61,12 +61,18 @@ public sealed unsafe partial class VideoTranscodeService
         var filters = new List<string> { source.FrameParameters };
         if (source.IsHdr && !target.IsHdr)
         {
-            // Float linear light avoids clipping HDR before the tone mapper. The
-            // tonemap filter uses source mastering metadata for its peak estimate.
-            filters.Add($"zscale={source.InputParameters}:p={(int)target.Primaries}:t=linear:m=gbr:r=full:npl=100");
+            // BT.2408 漫反射白基准 npl=203；mobius:desat=0:param=0.6 禁用过激高光去饱和并推后滚降拐点，
+            // 输出使用 sRGB 曲线（iec61966-2-1）使暗部更扎实，最后由 target.FrameParameters 回标 BT.709 兼容播放器。
+            // 单次 zscale 合并线性化与目标原色转换（与两步 zscale 逐像素一致且更快）；
+            // 整数 YUV 输出用 ordered 抖动替代串行 error_diffusion，浮点 RGB 目标无需抖动。
+            string outputTransfer = target.Transfer == AVColorTransferCharacteristic.AVCOL_TRC_BT709
+                ? "iec61966-2-1"
+                : ((int)target.Transfer).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string dither = target.Matrix == AVColorSpace.AVCOL_SPC_RGB ? "none" : "ordered";
+            filters.Add($"zscale={source.InputParameters}:p={(int)target.Primaries}:t=linear:m=gbr:r=full:npl=203");
             filters.Add("format=gbrpf32le");
-            filters.Add("tonemap=tonemap=mobius:param=0.3:desat=2");
-            filters.Add($"zscale=pin={(int)target.Primaries}:tin=linear:min=gbr:rin=full:{target.OutputParameters}:npl=100:d=error_diffusion");
+            filters.Add("tonemap=tonemap=mobius:desat=0:param=0.6");
+            filters.Add($"zscale=pin={(int)target.Primaries}:tin=linear:min=gbr:rin=full:p={(int)target.Primaries}:t={outputTransfer}:m={(int)target.Matrix}:r={target.RangeName}:npl=203:d={dither}");
         }
         else if (!source.IsHdr && target.IsHdr)
         {

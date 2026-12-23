@@ -126,6 +126,8 @@ public sealed unsafe partial class VideoTranscodeService
     private sealed class PreviewConverter : IDisposable
     {
         private SwsContext* _scale;
+        private AVFrame* _scaleFrame;
+        private bool _scaleReusable;
         private CudaVideoContext? _cudaPreview;
         private CudaVideoContext.CudaBuffer? _cudaPreviewPixels;
         private CudaColorLut? _cudaPreviewLut;
@@ -135,10 +137,6 @@ public sealed unsafe partial class VideoTranscodeService
         private AVFrame* _lastFrame;
         private double _lastPosition;
         private bool _pendingFinal;
-        private readonly byte*[] _source = new byte*[8];
-        private readonly int[] _sourceStride = new int[8];
-        private readonly byte*[] _target = new byte*[4];
-        private readonly int[] _targetStride = new int[4];
         private AVFilterGraph* _hdrGraph;
         private AVFilterContext* _hdrSource;
         private AVFilterContext* _hdrSink;
@@ -187,24 +185,50 @@ public sealed unsafe partial class VideoTranscodeService
             if (frame->format == (int)AVPixelFormat.AV_PIX_FMT_CUDA) return ConvertCuda(frame, position, reusable);
             if (ReadColor(frame).IsHdr) frame = ToneMapPreview(frame);
             var (width, height) = PreviewSize(frame);
-            _scale = ffmpeg.sws_getCachedContext(_scale, frame->width, frame->height, (AVPixelFormat)frame->format,
-                width, height, AVPixelFormat.AV_PIX_FMT_BGRA, (int)SwsFlags.SWS_FAST_BILINEAR, null, null, null);
-            if (_scale == null) throw new InvalidOperationException("Cannot scale preview frame");
             int length = checked(width * height * 4);
             byte[] pixels = reusable ? _pixels?.Length == length ? _pixels : _pixels = new byte[length] : new byte[length];
-            for (uint i = 0; i < 8; i++)
+            int rowBytes = width * 4;
+            // HDR 色调映射或已对齐的 BGRA 帧无需再次经过 sws_scale。
+            if (frame->format == (int)AVPixelFormat.AV_PIX_FMT_BGRA && frame->width == width && frame->height == height && frame->linesize[0] >= rowBytes)
             {
-                _source[i] = frame->data[i];
-                _sourceStride[i] = frame->linesize[i];
+                fixed (byte* data = pixels) CopyBgraRows(frame->data[0], frame->linesize[0], data, rowBytes, height);
+                return new VideoPreviewFrame(pixels, width, height, position);
             }
-            fixed (byte* data = pixels)
+            if (_scale == null || _scaleReusable != reusable)
             {
-                _target[0] = data;
-                _targetStride[0] = width * 4;
-                int ret = ffmpeg.sws_scale(_scale, _source, _sourceStride, 0, frame->height, _target, _targetStride);
-                if (ret < 0) throw FFmpegNative.CreateException(ret, "Cannot scale preview frame");
+                if (_scale != null) ffmpeg.sws_freeContext(_scale);
+                _scale = ffmpeg.sws_alloc_context();
+                if (_scale == null) throw new OutOfMemoryException();
+                // 实时预览优先速度（多线程 + 最近邻下采样），避免默认单线程缩放拖慢转码。
+                _scale->flags = (uint)(reusable ? SwsFlags.SWS_POINT : SwsFlags.SWS_FAST_BILINEAR);
+                _scale->threads = 0;
+                _scaleReusable = reusable;
             }
+            if (_scaleFrame == null || _scaleFrame->width != width || _scaleFrame->height != height)
+            {
+                var old = _scaleFrame;
+                ffmpeg.av_frame_free(&old);
+                _scaleFrame = ffmpeg.av_frame_alloc();
+                if (_scaleFrame == null) throw new OutOfMemoryException();
+                _scaleFrame->format = (int)AVPixelFormat.AV_PIX_FMT_BGRA;
+                _scaleFrame->width = width;
+                _scaleFrame->height = height;
+                int alloc = ffmpeg.av_frame_get_buffer(_scaleFrame, 32);
+                if (alloc < 0) throw FFmpegNative.CreateException(alloc, "Cannot allocate preview frame");
+            }
+            int ret = ffmpeg.sws_scale_frame(_scale, _scaleFrame, frame);
+            if (ret < 0) throw FFmpegNative.CreateException(ret, "Cannot scale preview frame");
+            fixed (byte* data = pixels) CopyBgraRows(_scaleFrame->data[0], _scaleFrame->linesize[0], data, rowBytes, height);
             return new VideoPreviewFrame(pixels, width, height, position);
+        }
+
+        private static void CopyBgraRows(byte* source, int sourceStride, byte* destination, int rowBytes, int height)
+        {
+            if (sourceStride == rowBytes)
+                Buffer.MemoryCopy(source, destination, checked((long)rowBytes * height), checked((long)rowBytes * height));
+            else
+                for (int y = 0; y < height; y++)
+                    Buffer.MemoryCopy(source + (long)y * sourceStride, destination + (long)y * rowBytes, rowBytes, rowBytes);
         }
 
         private VideoPreviewFrame ConvertCuda(AVFrame* frame, double position, bool reusable)
@@ -262,6 +286,9 @@ public sealed unsafe partial class VideoTranscodeService
             _pixels = null;
             if (_scale != null) ffmpeg.sws_freeContext(_scale);
             _scale = null;
+            var scaleFrame = _scaleFrame;
+            ffmpeg.av_frame_free(&scaleFrame);
+            _scaleFrame = null;
             var pixels = _cudaPreviewPixels;
             var cuda = _cudaPreview;
             _cudaPreviewPixels = null;
@@ -289,7 +316,9 @@ public sealed unsafe partial class VideoTranscodeService
                 var decoder = new AVCodecContext
                 {
                     width = frame->width, height = frame->height, pix_fmt = (AVPixelFormat)frame->format,
-                    sample_aspect_ratio = frame->sample_aspect_ratio
+                    sample_aspect_ratio = frame->sample_aspect_ratio,
+                    color_primaries = frame->color_primaries, color_trc = frame->color_trc,
+                    colorspace = frame->colorspace, color_range = frame->color_range
                 };
                 var stream = new AVStream { time_base = new AVRational { num = 1, den = 90000 } };
                 _hdrSource = CreateBufferSource(_hdrGraph, &decoder, &stream);

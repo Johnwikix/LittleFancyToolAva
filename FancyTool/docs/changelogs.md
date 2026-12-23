@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2026-12-23（修复视频转码性能与 HDR→SDR 色调映射）
+
+- 参照 `Dlss5TestDemo` 接管 FFmpeg 日志：在 `FFmpegNative.TryLoad` 注册 `av_log_set_callback` 并过滤级别转发至 Serilog（`AV_LOG_ERROR`），消除默认 INFO/警告刷屏（验证样本 stderr 238 → 0 行）及 WinExe 无效 stderr 触发的崩溃风险，`broken.mp4` 仍正常记录 `moov atom not found`。
+- 修复 HDR→SDR 色调映射发灰过曝：`BuildColorFilters` 改为 `npl=203`（BT.2408 漫反射白基准）、`tonemap=tonemap=mobius:desat=0:param=0.6`、`iec61966-2-1` 输出曲线（由末尾 `setparams` 回标 `bt709`），单次 `zscale` 合并线性化与目标原色转换（与两步法逐像素一致），整数 YUV 改用 `ordered` 抖动、浮点 RGB 用 `none`。203 nit 白由 249 回到 231、18% 灰由 166 回到 117，红/绿/黄饱和度由 0.25/0.25/0.06 恢复至 0.96–1.00（与 `Dlss5TestDemo` 参考一致）。
+- 修复全范围（`pc`）HDR 黑位抬高：`CreateBufferSource` 显式传入 `colorspace`/`range`（RGB 覆写格式固定为 RGB/JPEG），`PreviewConverter.ToneMapPreview` 透传源帧色彩标签，全范围 PQ 预览黑位由 14 恢复至 0。
+- 优化视频转码预览与缩放路径：`PreviewConverter.Convert` 对同尺寸 BGRA 跳过冗余 `sws_scale`，其余格式改用多线程 `sws_scale_frame`（实时预览 `SWS_POINT`）；`CudaVideoPlan.TryCreate` 在无超分且缩放为恒等操作（如 1080p 源配 `FitWithin 1920×1080` 预设）时保留 NVDEC→CUDA→NVENC 显存管线。RTX 5070 Ti 1080p60 120 帧实测：`tv-mixed-sdr-prev` 103.5→337.3 fps（3.26×），`ts2-hdr-fit1080-sdr-prev` 116.9→339.0 fps（2.90×），`ts2-sdr-fit1080-prev` 283.3→352.8 fps（1.24×），软解+`hevc_nvenc` 带预览 148.2→172.4 fps（1.16×），纯软件带预览 83.8→92.5 fps（1.10×）。
+- 验证：`FfmpegSmokeTest` `--hdr-only` 12/12（新增全范围 PQ 预览/转码黑位、203 nit 白、高饱和红与 `AV_LOG_ERROR` 回归）、`--editing-only` 12/12、`--copy-only` 12/12、`--concat-only` 14/14、`--pipeline-cpu` 全部通过；Windows Release（GUI/CLI）与 Linux `linux-x64` self-contained 构建均 0 警告 0 错误。未覆盖项：真实自然电影主观观感、GUI 实时预览交互、NativeAOT 发布实测；`--pipeline-cuda` 因隔离数据目录未下载 TensorRT RTX EP 抛出既有 `Nullable.Value` 异常，未在本轮修改。65³ CUDA LUT 在 `desat=0` 下对 BT.2020→BT.709 极饱和色域边界处存在插值误差（`hdr-tv` CUDA/CPU PSNR 40.02 dB，灰阶均值差 0.038、渐变均值差 0.357）。
+
 ## 2026-12-06（修复 MSIX 干净打包缺少 CLI）
 
 - 在 .NET SDK 收集发布输出组前发布 `fancy-tool` 并加入包负载，修复干净构建时 `cli\fancy-tool.exe` 缺失触发的 `APPX0703`。

@@ -324,6 +324,21 @@ public sealed unsafe partial class VideoTranscodeService
         internal int Height { get; private set; }
         private T Own<T>(T resource) where T : IDisposable { _owned.Add(resource); return resource; }
 
+        private static bool IsNoOpScale(VideoTranscodeOptions options, int width, int height)
+        {
+            if (options.ScaleMode == ScaleMode.None) return true;
+            if (options.ScaleWidth <= 0 || options.ScaleHeight <= 0 || ((width | height) & 1) != 0) return false;
+            return options.ScaleMode switch
+            {
+                ScaleMode.Exact => width == options.ScaleWidth && height == options.ScaleHeight,
+                ScaleMode.Width => width == options.ScaleWidth,
+                ScaleMode.Height => height == options.ScaleHeight,
+                ScaleMode.FitWithin => width <= options.ScaleWidth && height <= options.ScaleHeight
+                    && (width == options.ScaleWidth || height == options.ScaleHeight),
+                _ => false
+            };
+        }
+
         internal static CudaVideoPlan? TryCreate(AVCodecContext* decoder, AVStream* stream, VideoTranscodeOptions options,
             double fps, long durationMs, IVideoFrameUpscaler? upscaler, IVideoInterpolationService? service, CancellationToken ct)
         {
@@ -331,7 +346,8 @@ public sealed unsafe partial class VideoTranscodeService
                 || options.HardwareBackend != HardwareBackend.Nvidia || options.Container == VideoContainer.Gif
                 || options.InterpolationMode is not (VideoInterpolationMode.None or VideoInterpolationMode.Rife)
                 || options.CropEnabled || options.Denoise != DenoiseMode.None || options.Deinterlace != DeinterlaceMode.None
-                || options.ScaleMode != ScaleMode.None || options.FpsMode != FpsMode.SameAsSource
+                || (options.ScaleMode != ScaleMode.None && (upscaler != null || !IsNoOpScale(options, decoder->width, decoder->height)))
+                || options.FpsMode != FpsMode.SameAsSource
                 || decoder->chroma_sample_location is not (AVChromaLocation.AVCHROMA_LOC_UNSPECIFIED or AVChromaLocation.AVCHROMA_LOC_LEFT)
                 || ((decoder->width | decoder->height) & 1) != 0
                 || (AVPixelFormat)stream->codecpar->format is not (AVPixelFormat.AV_PIX_FMT_YUV420P or AVPixelFormat.AV_PIX_FMT_NV12

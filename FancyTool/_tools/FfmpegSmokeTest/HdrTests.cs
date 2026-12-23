@@ -135,6 +135,40 @@ internal static partial class Program
                     throw new InvalidOperationException("Super-resolution changed output dynamic range or dimensions");
             }
         });
+        RunExtra("HDR to SDR preserves contrast, saturation, and full-range black level", () =>
+        {
+            string pcPq = Path.Combine(workDir, "pq-full-range-bars.mp4");
+            WriteFullRangePqFixture(pcPq);
+            var pcPreview = service.GetPreviewAsync(pcPq, 0).GetAwaiter().GetResult()!;
+            int blackOffset = (16 * pcPreview.Width + 16) * 4;
+            if (pcPreview.Pixels[blackOffset] > 4 || pcPreview.Pixels[blackOffset + 1] > 4 || pcPreview.Pixels[blackOffset + 2] > 4)
+                throw new InvalidOperationException($"Full-range HDR preview lifted black level: ({pcPreview.Pixels[blackOffset + 2]},{pcPreview.Pixels[blackOffset + 1]},{pcPreview.Pixels[blackOffset]})");
+            int whiteOffset = (16 * pcPreview.Width + pcPreview.Width / 2 + 8) * 4;
+            if (pcPreview.Pixels[whiteOffset + 2] is < 210 or > 240)
+                throw new InvalidOperationException($"203-nit white mis-mapped in preview: {pcPreview.Pixels[whiteOffset + 2]}");
+            int redOffset = (pcPreview.Height - 16) * pcPreview.Width * 4 + 16 * 4;
+            int r = pcPreview.Pixels[redOffset + 2], g = pcPreview.Pixels[redOffset + 1], b = pcPreview.Pixels[redOffset];
+            double sat = r == 0 ? 0 : (Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b))) / (double)Math.Max(r, Math.Max(g, b));
+            if (sat < 0.85)
+                throw new InvalidOperationException($"Saturated HDR red was desaturated in preview: rgb=({r},{g},{b}) sat={sat:F2}");
+
+            string sdrOut = Path.Combine(workDir, "pq-pc-to-sdr.mp4");
+            service.TranscodeAsync(pcPq, sdrOut, Options(VideoHdrOutput.ForceSdr)).GetAwaiter().GetResult();
+            var sdrInfo = service.ProbeAsync(sdrOut).GetAwaiter().GetResult()!;
+            if (sdrInfo.IsHdr || sdrInfo.ColorPrimaries != "bt709" || sdrInfo.ColorTransfer != "bt709" || sdrInfo.ColorRange != "tv")
+                throw new InvalidOperationException($"Wrong SDR tags for full-range HDR source: {sdrInfo}");
+            var sdrPreview = service.GetPreviewAsync(sdrOut, 0).GetAwaiter().GetResult()!;
+            if (sdrPreview.Pixels[blackOffset + 2] > 4)
+                throw new InvalidOperationException($"Full-range HDR->SDR lifted black level: {sdrPreview.Pixels[blackOffset + 2]}");
+            if (sdrPreview.Pixels[whiteOffset + 2] is < 210 or > 240)
+                throw new InvalidOperationException($"203-nit white mis-mapped in HDR->SDR: {sdrPreview.Pixels[whiteOffset + 2]}");
+            int sr = sdrPreview.Pixels[redOffset + 2], sg = sdrPreview.Pixels[redOffset + 1], sb = sdrPreview.Pixels[redOffset];
+            double sSat = Math.Max(sr, Math.Max(sg, sb)) == 0 ? 0 : (Math.Max(sr, Math.Max(sg, sb)) - Math.Min(sr, Math.Min(sg, sb))) / (double)Math.Max(sr, Math.Max(sg, sb));
+            if (sSat < 0.85)
+                throw new InvalidOperationException($"Saturated HDR red was desaturated in HDR->SDR: rgb=({sr},{sg},{sb}) sat={sSat:F2}");
+            if (ffmpeg.av_log_get_level() != ffmpeg.AV_LOG_ERROR)
+                throw new InvalidOperationException($"Expected AV_LOG_ERROR, got {ffmpeg.av_log_get_level()}");
+        });
         Console.WriteLine($"HDR smoke tests: {_runCount} cases, {_failures} failures");
         return _failures == 0 ? 0 : 1;
     }
@@ -187,6 +221,108 @@ internal static partial class Program
             ffmpeg.av_packet_free(&packet);
             if (decoder != null) ffmpeg.avcodec_free_context(&decoder);
             if (input != null) ffmpeg.avformat_close_input(&input);
+        }
+    }
+
+    private static unsafe void WriteFullRangePqFixture(string path, int width = 96, int height = 64, int count = 4, int fps = 4)
+    {
+        AVFormatContext* output = null;
+        AVCodecContext* encoder = null;
+        AVFilterGraph* graph = null;
+        AVFrame* input = ffmpeg.av_frame_alloc();
+        AVFrame* converted = ffmpeg.av_frame_alloc();
+        AVPacket* packet = ffmpeg.av_packet_alloc();
+        try
+        {
+            input->width = width;
+            input->height = height;
+            input->format = (int)AVPixelFormat.AV_PIX_FMT_GBRPF32LE;
+            if (ffmpeg.av_frame_get_buffer(input, 32) < 0) throw new OutOfMemoryException();
+            // 上半区：0 nit 黑 + 203 nit 白；下半区：高饱和亮红（2.0 linear）
+            for (int y = 0; y < height; y++)
+            {
+                float* gRow = (float*)(input->data[0] + y * input->linesize[0]);
+                float* bRow = (float*)(input->data[1] + y * input->linesize[1]);
+                float* rRow = (float*)(input->data[2] + y * input->linesize[2]);
+                for (int x = 0; x < width; x++)
+                {
+                    if (y < height / 2)
+                    {
+                        float v = x < width / 2 ? 0f : 1f;
+                        rRow[x] = gRow[x] = bRow[x] = v;
+                    }
+                    else
+                    {
+                        rRow[x] = 2f;
+                        gRow[x] = 0f;
+                        bRow[x] = 0f;
+                    }
+                }
+            }
+            graph = ffmpeg.avfilter_graph_alloc();
+            var srcFilter = ffmpeg.avfilter_get_by_name("buffer");
+            var sinkFilter = ffmpeg.avfilter_get_by_name("buffersink");
+            var src = ffmpeg.avfilter_graph_alloc_filter(graph, srcFilter, "in");
+            var sink = ffmpeg.avfilter_graph_alloc_filter(graph, sinkFilter, "out");
+            if (ffmpeg.avfilter_init_str(src, $"video_size={width}x{height}:pix_fmt={(int)AVPixelFormat.AV_PIX_FMT_GBRPF32LE}:time_base=1/{fps}:pixel_aspect=1/1:frame_rate={fps}/1:colorspace=0:range=2") < 0
+                || ffmpeg.avfilter_init_str(sink, null) < 0)
+                throw new InvalidOperationException("Cannot init full-range PQ fixture graph");
+            AVFilterInOut* outputs = ffmpeg.avfilter_inout_alloc();
+            AVFilterInOut* inputs = ffmpeg.avfilter_inout_alloc();
+            outputs->name = ffmpeg.av_strdup("in"); outputs->filter_ctx = src; outputs->pad_idx = 0; outputs->next = null;
+            inputs->name = ffmpeg.av_strdup("out"); inputs->filter_ctx = sink; inputs->pad_idx = 0; inputs->next = null;
+            try
+            {
+                if (ffmpeg.avfilter_graph_parse_ptr(graph, "zscale=pin=bt709:tin=linear:min=gbr:rin=full:p=bt2020:t=smpte2084:m=bt2020nc:r=full:npl=203,format=yuv420p10le", &inputs, &outputs, null) < 0
+                    || ffmpeg.avfilter_graph_config(graph, null) < 0)
+                    throw new InvalidOperationException("Cannot configure full-range PQ fixture graph");
+            }
+            finally { ffmpeg.avfilter_inout_free(&inputs); ffmpeg.avfilter_inout_free(&outputs); }
+            input->pts = 0;
+            if (ffmpeg.av_buffersrc_add_frame_flags(src, input, (int)AvBuffersrcFlag.AV_BUFFERSRC_FLAG_KEEP_REF) < 0
+                || ffmpeg.av_buffersink_get_frame(sink, converted) < 0)
+                throw new InvalidOperationException("Cannot convert full-range PQ fixture frame");
+
+            ffmpeg.avformat_alloc_output_context2(&output, null, "mp4", path);
+            var codec = ffmpeg.avcodec_find_encoder_by_name("libx265");
+            encoder = ffmpeg.avcodec_alloc_context3(codec);
+            encoder->width = width; encoder->height = height;
+            encoder->time_base = new AVRational { num = 1, den = fps };
+            encoder->framerate = new AVRational { num = fps, den = 1 };
+            encoder->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P10LE;
+            encoder->color_primaries = AVColorPrimaries.AVCOL_PRI_BT2020;
+            encoder->color_trc = AVColorTransferCharacteristic.AVCOL_TRC_SMPTE2084;
+            encoder->colorspace = AVColorSpace.AVCOL_SPC_BT2020_NCL;
+            encoder->color_range = AVColorRange.AVCOL_RANGE_JPEG;
+            encoder->flags |= ffmpeg.AV_CODEC_FLAG_GLOBAL_HEADER;
+            ffmpeg.av_opt_set(encoder->priv_data, "preset", "ultrafast", 0);
+            ffmpeg.av_opt_set(encoder->priv_data, "tune", "zerolatency", 0);
+            ffmpeg.av_opt_set(encoder->priv_data, "profile", "main10", 0);
+            ffmpeg.av_opt_set(encoder->priv_data, "x265-params", "log-level=error:range=full:hdr-opt=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400", 0);
+            if (ffmpeg.avcodec_open2(encoder, codec, null) < 0) throw new InvalidOperationException("Cannot open full-range PQ encoder");
+            var stream = ffmpeg.avformat_new_stream(output, null);
+            stream->time_base = encoder->time_base;
+            ffmpeg.avcodec_parameters_from_context(stream->codecpar, encoder);
+            if (ffmpeg.avio_open(&output->pb, path, ffmpeg.AVIO_FLAG_WRITE) < 0 || ffmpeg.avformat_write_header(output, null) < 0)
+                throw new InvalidOperationException("Cannot write full-range PQ fixture");
+            converted->color_primaries = encoder->color_primaries; converted->color_trc = encoder->color_trc;
+            converted->colorspace = encoder->colorspace; converted->color_range = encoder->color_range;
+            for (int i = 0; i < count; i++)
+            {
+                converted->pts = i;
+                if (ffmpeg.avcodec_send_frame(encoder, converted) < 0) throw new InvalidOperationException("Cannot encode full-range PQ fixture");
+                WriteFixturePackets(output, encoder, stream, packet);
+            }
+            ffmpeg.avcodec_send_frame(encoder, null);
+            WriteFixturePackets(output, encoder, stream, packet);
+            ffmpeg.av_write_trailer(output);
+        }
+        finally
+        {
+            ffmpeg.av_frame_free(&input); ffmpeg.av_frame_free(&converted); ffmpeg.av_packet_free(&packet);
+            if (graph != null) ffmpeg.avfilter_graph_free(&graph);
+            if (encoder != null) ffmpeg.avcodec_free_context(&encoder);
+            if (output != null) { if (output->pb != null) ffmpeg.avio_closep(&output->pb); ffmpeg.avformat_free_context(output); }
         }
     }
 

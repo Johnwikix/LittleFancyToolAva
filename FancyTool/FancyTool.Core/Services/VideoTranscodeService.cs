@@ -917,7 +917,8 @@ public sealed unsafe partial class VideoTranscodeService : IVideoTranscodeServic
     // ── 滤镜图搭建 ──
 
     private static AVFilterContext* CreateBufferSource(AVFilterGraph* graph, AVCodecContext* dec, AVStream* stream,
-        int width = 0, int height = 0, AVPixelFormat? pixelFormat = null, AVRational? timeBase = null, AVRational? aspect = null)
+        int width = 0, int height = 0, AVPixelFormat? pixelFormat = null, AVRational? timeBase = null, AVRational? aspect = null,
+        AVColorSpace? colorspace = null, AVColorRange? range = null)
     {
         AVFilter* srcFilter = ffmpeg.avfilter_get_by_name("buffer");
         if (srcFilter == null) throw new InvalidOperationException("avfilter 缺少 buffer 源");
@@ -931,10 +932,20 @@ public sealed unsafe partial class VideoTranscodeService : IVideoTranscodeServic
         AVRational sar = aspect ?? dec->sample_aspect_ratio;
         if (sar.num <= 0 || sar.den <= 0) sar = new AVRational { num = 1, den = 1 };
 
+        AVPixelFormat effectiveFmt = pixelFormat ?? dec->pix_fmt;
+        var descriptor = ffmpeg.av_pix_fmt_desc_get(effectiveFmt);
+        bool isRgb = descriptor != null && (descriptor->flags & ffmpeg.AV_PIX_FMT_FLAG_RGB) != 0;
+        // 显式传入 colorspace/range：避免 NVDEC 的 p010le/nv12 在自动插入 swscale 转为平面格式时
+        // 把 full range (pc) 误压为 limited (tv) 导致黑位抬高发灰；RGB 覆写格式不得沿用 YUV 解码器标签。
+        AVColorSpace effectiveCs = colorspace ?? (isRgb ? AVColorSpace.AVCOL_SPC_RGB : dec->colorspace);
+        AVColorRange effectiveRange = range ?? (isRgb ? AVColorRange.AVCOL_RANGE_JPEG : dec->color_range);
+
         string args = $"video_size={Math.Max(width > 0 ? width : dec->width, 1)}x{Math.Max(height > 0 ? height : dec->height, 1)}:" +
-                      $"pix_fmt={(int)(pixelFormat ?? dec->pix_fmt)}:" +
+                      $"pix_fmt={(int)effectiveFmt}:" +
                       $"time_base={tb.num}/{tb.den}:pixel_aspect={sar.num}/{sar.den}:" +
                       $"frame_rate={fr.num}/{fr.den}";
+        if (effectiveCs != AVColorSpace.AVCOL_SPC_UNSPECIFIED) args += $":colorspace={(int)effectiveCs}";
+        if (effectiveRange != AVColorRange.AVCOL_RANGE_UNSPECIFIED) args += $":range={(int)effectiveRange}";
         if (ffmpeg.avfilter_init_str(ctx, args) < 0)
             throw new InvalidOperationException("buffer 源初始化失败");
         return ctx;
