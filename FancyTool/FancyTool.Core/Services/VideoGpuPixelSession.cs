@@ -47,9 +47,8 @@ internal sealed unsafe class VideoGpuPixelSession : IDisposable
                 throw new NotSupportedException(LocalizationRegistry.Get("VideoTranscode.Interp_InvalidModel"));
             Device = networkDevice with { UsesGpuPixels = true };
             _guard = new(Device);
-            using var memory = OrtEnv.Instance().GetEpDevices().First(d => WindowsMlAccelerator.IsTensorRtProvider(d.EpName)
-                && d.EpOptions.Entries.TryGetValue("device_id", out var id) && id == deviceId.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                .GetMemoryInfo(OrtDeviceMemoryType.DEFAULT);
+            using var memory = WindowsMlAccelerator.TensorRtMemory(deviceId, OrtDeviceMemoryType.DEFAULT)
+                ?? throw new NotSupportedException(LocalizationRegistry.Get("VideoTranscode.Sr_VendorGpuRequired"));
             var gpu = Own(new OrtAllocator(_network, memory));
             int plane = checked(width * height);
             _cudaPixels = Own(new CudaVideoContext(deviceId));

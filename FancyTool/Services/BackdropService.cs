@@ -1,9 +1,9 @@
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Styling;
 using FancyToolAva.Models;
 
@@ -19,7 +19,7 @@ namespace FancyToolAva.Services
     /// Mica / 亚克力等系统背景（等价 WinUI 的 MicaBackdrop / DesktopAcrylicBackdrop）。
     /// 非 Windows 平台强制回退纯色。
     /// </summary>
-    public sealed class BackdropService : IBackdropService
+    public sealed class BackdropService : IBackdropService, IDisposable
     {
         private static readonly Color TintDark = Color.Parse("#FF202020");
         private static readonly Color TintLight = Color.Parse("#FFF3F3F3");
@@ -34,56 +34,94 @@ namespace FancyToolAva.Services
 
         internal static bool SupportsMica => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
 
+        private static readonly IBrush SolidDark = new ImmutableSolidColorBrush(TintDark);
+        private static readonly IBrush SolidLight = new ImmutableSolidColorBrush(TintLight);
+        private static readonly IReadOnlyList<WindowTransparencyLevel> OpaqueHint = [WindowTransparencyLevel.None];
+        private static readonly IReadOnlyList<WindowTransparencyLevel> ClearHint = [WindowTransparencyLevel.Transparent];
+        private static readonly IReadOnlyList<WindowTransparencyLevel> MicaHint = [WindowTransparencyLevel.Mica];
+        private static readonly IReadOnlyList<WindowTransparencyLevel> AcrylicHint =
+            [WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur];
+
         private readonly AppObserveModel _app;
+        private AppPreferences? _preferences;
+        private bool _disposed;
         private Window? _window;
         private Panel? _layerHost;
         private ExperimentalAcrylicBorder? _acrylicLayer;
-        private IReadOnlyList<WindowTransparencyLevel> _appliedHint = [];
+        private bool _contentTransparent;
 
-        public BackdropService(AppObserveModel app)
-        {
-            _app = app;
-            _app.PropertyChanged += OnAppPropertyChanged;
-            SubscribePreferences(_app.Preferences);
-        }
+        public BackdropService(AppObserveModel app) => _app = app;
 
         public void Attach(Window window, Panel layerHost)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (ReferenceEquals(window, _window) && ReferenceEquals(layerHost, _layerHost)) return;
+            Detach();
             _window = window;
             _layerHost = layerHost;
-
-            if (Application.Current is { } app)
-            {
-                // 深浅主题切换时亚克力着色需要跟随刷新
-                app.ActualThemeVariantChanged += (_, _) => Apply();
-            }
-
-            Apply();
+            _app.PropertyChanged += OnAppPropertyChanged;
+            window.ActualThemeVariantChanged += OnThemeChanged;
+            window.Closed += OnWindowClosed;
+            SubscribePreferences();
         }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Detach();
+        }
+
+        private void OnWindowClosed(object? sender, EventArgs e) => Detach();
+
+        private void Detach()
+        {
+            if (_window is not { } window) return;
+            window.Closed -= OnWindowClosed;
+            window.ActualThemeVariantChanged -= OnThemeChanged;
+            _app.PropertyChanged -= OnAppPropertyChanged;
+            if (_preferences != null) _preferences.PropertyChanged -= OnPreferencesPropertyChanged;
+            _preferences = null;
+            RemoveAcrylicLayer();
+            SetContentBackgroundTransparent(false);
+            window.ClearValue(Window.BackgroundProperty);
+            window.ClearValue(Window.TransparencyBackgroundFallbackProperty);
+            window.ClearValue(Window.TransparencyLevelHintProperty);
+            _window = null;
+            _layerHost = null;
+        }
+
+        private void OnThemeChanged(object? sender, EventArgs e) => Apply();
 
         private void OnAppPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName == nameof(AppObserveModel.Preferences))
-            {
-                SubscribePreferences(_app.Preferences);
-                Apply();
-            }
+            if (e.PropertyName == nameof(AppObserveModel.Preferences)) SubscribePreferences();
         }
 
-        private void SubscribePreferences(AppPreferences preferences)
+        private void SubscribePreferences()
         {
-            preferences.PropertyChanged += OnPreferencesPropertyChanged;
+            if (_preferences != null) _preferences.PropertyChanged -= OnPreferencesPropertyChanged;
+            _preferences = _app.Preferences;
+            _preferences.PropertyChanged += OnPreferencesPropertyChanged;
+            ApplyTheme();
+            Apply();
+        }
+
+        // 反序列化临时对象不应改变应用主题，只有当前窗口使用的偏好可以驱动界面。
+        private void ApplyTheme()
+        {
+            if (Application.Current is { } app) app.RequestedThemeVariant = _app.Preferences.ToAvalonia();
         }
 
         private void OnPreferencesPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName is nameof(AppPreferences.BackdropIndex)
-                or nameof(AppPreferences.AcrylicTintIndex)
-                or nameof(AppPreferences.AcrylicTintOpacity)
-                or nameof(AppPreferences.AcrylicMaterialOpacity))
-            {
+            if (e.PropertyName == nameof(AppPreferences.ThemeIndex))
+                ApplyTheme();
+            else if (e.PropertyName == nameof(AppPreferences.BackdropIndex) ||
+                (EffectiveMode == BackdropMode.CustomAcrylic && e.PropertyName is
+                    nameof(AppPreferences.AcrylicTintIndex) or nameof(AppPreferences.AcrylicTintOpacity)
+                    or nameof(AppPreferences.AcrylicMaterialOpacity)))
                 Apply();
-            }
         }
 
         private BackdropMode EffectiveMode
@@ -105,31 +143,22 @@ namespace FancyToolAva.Services
 
             var mode = EffectiveMode;
 
-            // WinUI: SystemBackdrop / MicaBackdrop / DesktopAcrylicBackdrop
-            // Avalonia: Window.TransparencyLevelHint（Win32 层自动调用 DWM）
             var hint = mode switch
             {
-                BackdropMode.Transparent => new[] { WindowTransparencyLevel.Transparent },
-                BackdropMode.Acrylic or BackdropMode.CustomAcrylic => new[]
-                {
-                    WindowTransparencyLevel.AcrylicBlur,
-                    WindowTransparencyLevel.Blur // Win10 回退
-                },
-                BackdropMode.Mica => new[] { WindowTransparencyLevel.Mica },
-                _ => new[] { WindowTransparencyLevel.None }
+                BackdropMode.Transparent => ClearHint,
+                BackdropMode.Acrylic or BackdropMode.CustomAcrylic => AcrylicHint,
+                BackdropMode.Mica => MicaHint,
+                _ => OpaqueHint
             };
 
-            // 两个亚克力模式之间切换时 hint 相同，重复赋值会让 Win32 端重设
-            // DWM accent，造成闪烁/残影
-            if (!hint.SequenceEqual(_appliedHint))
-            {
+            // 两种亚克力使用相同的 hint，避免重设 DWM accent 产生闪烁。
+            if (!ReferenceEquals(_window.TransparencyLevelHint, hint))
                 _window.TransparencyLevelHint = hint;
-                _appliedHint = hint;
-            }
 
             bool backdropActive = mode != BackdropMode.None;
-            // 清除本地值即回到主题默认的 ApplicationPageBackgroundThemeBrush
-            _window.Background = backdropActive ? Brushes.Transparent : null;
+            var fallback = _window.ActualThemeVariant == ThemeVariant.Dark ? SolidDark : SolidLight;
+            _window.TransparencyBackgroundFallback = fallback;
+            _window.Background = backdropActive ? Brushes.Transparent : fallback;
             SetContentBackgroundTransparent(backdropActive);
 
             if (mode is BackdropMode.Acrylic or BackdropMode.CustomAcrylic)
@@ -210,9 +239,11 @@ namespace FancyToolAva.Services
         {
             // FANavigationView 内容区默认用 NavigationViewContentBackground 遮住窗口背景，
             // 启用背景效果时在窗口作用域覆盖为透明，关闭时移除覆盖还原主题默认
+            if (transparent == _contentTransparent) return;
+            _contentTransparent = transparent;
             if (transparent)
             {
-                _window!.Resources["NavigationViewContentBackground"] = new SolidColorBrush(Colors.Transparent);
+                _window!.Resources["NavigationViewContentBackground"] = Brushes.Transparent;
             }
             else
             {

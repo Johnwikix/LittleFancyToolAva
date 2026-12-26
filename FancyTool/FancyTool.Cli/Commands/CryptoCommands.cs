@@ -1,10 +1,8 @@
 using System.Security.Cryptography;
-using System.Text;
 using FancyToolAva.Algorithms;
 using FancyToolAva.Algorithms.Encryption;
 using FancyToolAva.Utils;
 using Org.BouncyCastle.Crypto.Digests;
-using Org.BouncyCastle.Utilities.Encoders;
 
 namespace FancyToolAva.Cli.Commands;
 
@@ -25,8 +23,8 @@ internal static class CryptoCommands
             map[$"hash {captured}"] = ctx => HashAsync(ctx, captured);
         }
 
-        map["base64 encode"] = Base64EncodeAsync;
-        map["base64 decode"] = Base64DecodeAsync;
+        map["base64 encode"] = Base64Commands.EncodeAsync;
+        map["base64 decode"] = Base64Commands.DecodeAsync;
     }
 
     private static IEncryptionSymmetric CreateSymmetric(string group) => group switch
@@ -50,7 +48,7 @@ internal static class CryptoCommands
         IEncryptionSymmetric cipher = CreateSymmetric(group);
         string keyType = ctx.Args.GetChoice("--key-type", "text", "text", "base64", "hex")!;
         int keyLength = ctx.Args.GetInt("--key-length", DefaultKeyLength(group));
-        ValidateKeyLength(group, keyLength);
+        ValidateKeyLength(ctx, group, keyLength);
         string key = ToolMethod.GenerateSymmetricKey(keyLength, keyType);
         string iv = ToolMethod.GenerateSymmetricKey(cipher.IvBitLength, keyType);
         if (ctx.Json)
@@ -68,10 +66,9 @@ internal static class CryptoCommands
     private static async Task<int> SymmetricAsync(CliContext ctx, string group, bool encrypt)
     {
         IEncryptionSymmetric cipher = CreateSymmetric(group);
-        string input = (await ctx.ReadTextAsync().ConfigureAwait(false))!;
         string keyType = ctx.Args.GetChoice("--key-type", "text", "text", "base64", "hex")!;
         int keyLength = ctx.Args.GetInt("--key-length", DefaultKeyLength(group));
-        ValidateKeyLength(group, keyLength);
+        ValidateKeyLength(ctx, group, keyLength);
         string mode = ctx.Args.GetChoice("--mode", "CBC", "ECB", "CBC")!;
         string padding = ctx.Args.GetChoice("--padding", "PKCS7",
             group == "sm4" ? ["PKCS7", "ISO10126", "ZEROBYTE"] : ["PKCS7", "Zeros", "None"])!;
@@ -87,45 +84,31 @@ internal static class CryptoCommands
             key = ToolMethod.GenerateSymmetricKey(keyLength, keyType);
             generatedKey = true;
         }
-        if (string.IsNullOrEmpty(iv))
+        if (string.IsNullOrEmpty(iv) && mode == "CBC")
         {
-            // SM4 实现无条件要求 IV；AES/DES 仅在 CBC 解密时强制。
-            bool ivRequired = !encrypt && (mode == "CBC" || group == "sm4");
-            if (ivRequired) throw new CliUsageException(ctx.Zh ? "解密 CBC/SM4 密文需要 --iv。" : "CBC/SM4 decryption requires --iv.");
+            if (!encrypt) throw new CliUsageException(ctx.Zh ? "解密 CBC 密文需要 --iv。" : "CBC decryption requires --iv.");
             iv = ToolMethod.GenerateSymmetricKey(cipher.IvBitLength, keyType);
             generatedIv = true;
         }
 
+        ctx.ReportGeneratedKey(generatedKey ? key : null, generatedIv ? iv : null, keyType);
+        string input = await ctx.ReadTextAsync().ConfigureAwait(false);
         string result = encrypt
             ? cipher.Encrypt(input, key, padding, keyLength, iv, mode, outputFormat, keyType)
             : cipher.Decrypt(input, key, padding, keyLength, iv, mode, outputFormat, keyType);
 
-        if (generatedKey || generatedIv)
-            ctx.Info((ctx.Zh ? "已自动生成密钥/IV: " : "Generated key/IV: ")
-                     + $"key={key} iv={iv} key-type={keyType}");
-
-        string? outputPath = ctx.Args.Get("--out");
-        if (ctx.Json)
+        string? output = ctx.Args.Get("--out");
+        await ctx.WriteOutputAsync(result, output, new
         {
-            ctx.WriteJson(new
-            {
-                result,
-                key = generatedKey ? key : null,
-                iv = generatedIv ? iv : null,
-                keyType,
-                mode,
-                padding,
-                outputFormat,
-            });
-        }
-        else
-        {
-            await ctx.WriteOutputAsync(result, outputPath).ConfigureAwait(false);
-        }
+            result, output,
+            key = generatedKey ? key : null,
+            iv = generatedIv ? iv : null,
+            keyType, mode, padding, outputFormat,
+        }, sensitive: !encrypt).ConfigureAwait(false);
         return 0;
     }
 
-    private static void ValidateKeyLength(string group, int keyLength)
+    private static void ValidateKeyLength(CliContext ctx, string group, int keyLength)
     {
         bool valid = group switch
         {
@@ -134,83 +117,44 @@ internal static class CryptoCommands
             "sm4" => keyLength == 128,
             _ => false,
         };
-        if (!valid) throw new CliUsageException($"Unsupported {group.ToUpperInvariant()} key length: {keyLength}");
+        if (!valid) throw new CliUsageException(ctx.Zh
+            ? $"{group.ToUpperInvariant()} 不支持 {keyLength} 位密钥。"
+            : $"Unsupported {group.ToUpperInvariant()} key length: {keyLength}");
     }
 
     private static async Task<int> HashAsync(CliContext ctx, string algorithm)
     {
-        bool lower = ctx.Args.GetBool("--lower");
-        string text;
-        bool isFile = ctx.Args.Get("--input") is not null && !ctx.Args.Has("--text") && !ctx.Args.Has("--stdin");
-        if (isFile)
+        int length = ctx.Args.GetInt("--length", 32);
+        if (length is not (16 or 32))
+            throw new CliUsageException(ctx.Zh ? "MD5 输出长度必须为 16 或 32。" : "--length must be 16 or 32 for MD5.");
+        await using Stream input = ctx.OpenInput();
+        CancellationToken ct = ctx.CancellationToken;
+        byte[] hash = algorithm switch
         {
-            string file = ctx.Args.Get("--input")!;
-            if (!File.Exists(file)) throw new FileNotFoundException(file);
-            text = await Task.Run(() => HashFile(file, algorithm)).ConfigureAwait(false);
-        }
-        else
-        {
-            string input = (await ctx.ReadTextAsync().ConfigureAwait(false))!;
-            text = HashText(input, algorithm);
-        }
-
-        if (algorithm == "md5")
-        {
-            int length = ctx.Args.GetInt("--length", 32);
-            if (length is not (16 or 32)) throw new CliUsageException("--length must be 16 or 32 for MD5.");
-            if (length == 16 && text.Length >= 24) text = text.Substring(8, 16);
-        }
-        text = lower ? text.ToLowerInvariant() : text.ToUpperInvariant();
-
-        if (ctx.Json) ctx.WriteJson(new { algorithm, hash = text });
-        else await ctx.WriteOutputAsync(text, ctx.Args.Get("--out")).ConfigureAwait(false);
+            "md5" => await MD5.HashDataAsync(input, ct).ConfigureAwait(false),
+            "sha1" => await SHA1.HashDataAsync(input, ct).ConfigureAwait(false),
+            "sha256" => await SHA256.HashDataAsync(input, ct).ConfigureAwait(false),
+            "sha384" => await SHA384.HashDataAsync(input, ct).ConfigureAwait(false),
+            "sha512" => await SHA512.HashDataAsync(input, ct).ConfigureAwait(false),
+            "sm3" => await HashSm3Async(input, ct).ConfigureAwait(false),
+            _ => throw new ArgumentOutOfRangeException(nameof(algorithm)),
+        };
+        string text = ctx.Args.GetBool("--lower") ? Convert.ToHexStringLower(hash) : Convert.ToHexString(hash);
+        if (algorithm == "md5" && length == 16) text = text.Substring(8, 16);
+        string? output = ctx.Args.Get("--out");
+        await ctx.WriteOutputAsync(text, output, new { algorithm, hash = text, output }).ConfigureAwait(false);
         return 0;
     }
 
-    private static string HashText(string input, string algorithm) => algorithm switch
+    private static async Task<byte[]> HashSm3Async(Stream input, CancellationToken ct)
     {
-        "md5" => new Md5Encryption().Encrypt(input, "UPPER", 32),
-        "sm3" => new SM3Encryption().Encrypt(input, "UPPER", 0, null),
-        _ => new SHAEncrpytion().Encrypt(input, "UPPER", 0, algorithm.ToUpperInvariant()),
-    };
-
-    private static string HashFile(string path, string algorithm)
-    {
-        if (algorithm == "sm3")
-        {
-            using FileStream stream = File.OpenRead(path);
-            var digest = new SM3Digest();
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
-                digest.BlockUpdate(buffer, 0, read);
-            byte[] hash = new byte[digest.GetDigestSize()];
-            digest.DoFinal(hash, 0);
-            return Hex.ToHexString(hash);
-        }
-        string mode = algorithm.ToUpperInvariant();
-        return ToolMethod.CalculateFileHash(path, mode);
+        var digest = new SM3Digest();
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            digest.BlockUpdate(buffer, 0, read);
+        byte[] hash = new byte[digest.GetDigestSize()];
+        digest.DoFinal(hash, 0);
+        return hash;
     }
-
-    private static async Task<int> Base64EncodeAsync(CliContext ctx)
-    {
-        byte[] bytes = (await ctx.ReadBytesAsync().ConfigureAwait(false))!;
-        string result = Convert.ToBase64String(bytes);
-        if (ctx.Json && ctx.Args.Get("--out") is null) ctx.WriteJson(new { base64 = result });
-        else await ctx.WriteOutputAsync(result, ctx.Args.Get("--out")).ConfigureAwait(false);
-        return 0;
-    }
-
-    private static async Task<int> Base64DecodeAsync(CliContext ctx)
-    {
-        string input = (await ctx.ReadTextAsync().ConfigureAwait(false))!;
-        byte[] bytes;
-        try { bytes = Convert.FromBase64String(RemoveWhitespace(input)); }
-        catch (FormatException) { throw new CliUsageException(ctx.Zh ? "输入不是有效的 Base64。" : "Input is not valid Base64."); }
-        await ctx.WriteOutputAsync(bytes, ctx.Args.Get("--out")).ConfigureAwait(false);
-        return 0;
-    }
-
-    private static string RemoveWhitespace(string text) =>
-        new(text.Where(c => !char.IsWhiteSpace(c)).ToArray());
 }

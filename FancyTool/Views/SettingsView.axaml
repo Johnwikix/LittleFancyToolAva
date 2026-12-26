@@ -1,4 +1,4 @@
-﻿<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FancyToolAva.ViewModels"
              xmlns:models="clr-namespace:FancyToolAva.Models;assembly=FancyTool.Core"
@@ -42,10 +42,10 @@
 
             <Border Classes="ToolCard">
                 <StackPanel Classes="ToolCardContent">
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelTheme}" />
-                            <TextBlock Classes="Caption" Text="{Binding CaptionTheme}" />
+                            <TextBlock Classes="Caption" Text="{Binding CaptionTheme}" TextWrapping="Wrap" />
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                             <RadioButton Content="{Binding ThemeSystem}"
@@ -59,27 +59,41 @@
                                          IsChecked="{Binding App.Preferences.ThemeIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=2}" />
                         </StackPanel>
                     </Grid>
-                    <Grid ColumnDefinitions="Auto,*,Auto" Margin="0,8,0,4" IsEnabled="{Binding CanUseBackdrop}">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,8,0,4" IsEnabled="{Binding CanUseBackdrop}">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelBackdrop}" />
                             <TextBlock Classes="Caption" Text="{Binding CaptionBackdrop}" TextWrapping="Wrap" />
                         </StackPanel>
                         <ComboBox Grid.Column="2"
                                   Width="220" VerticalAlignment="Center"
+                                  AutomationProperties.AutomationId="SettingsBackdrop"
                                   ItemsSource="{Binding BackdropOptions}"
-                                  SelectedIndex="{Binding BackdropOptionIndex, Mode=TwoWay}" />
+                                  SelectedIndex="{Binding BackdropOptionIndex, Mode=TwoWay}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate x:DataType="models:LocalizedOption">
+                                    <TextBlock Text="{Binding Label}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
                     </Grid>
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4" IsEnabled="{Binding CanCustomizeAcrylic}">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4" IsVisible="{Binding CanCustomizeAcrylic}">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelAcrylicTint}" />
-                            <TextBlock Classes="Caption" Text="{Binding CaptionAcrylicTint}" />
+                            <TextBlock Classes="Caption" Text="{Binding CaptionAcrylicTint}" TextWrapping="Wrap" />
                         </StackPanel>
                         <ComboBox Grid.Column="2"
                                   Width="220" VerticalAlignment="Center"
+                                  AutomationProperties.AutomationId="SettingsAcrylicTint"
                                   ItemsSource="{Binding TintOptions}"
-                                  SelectedIndex="{Binding App.Preferences.AcrylicTintIndex, Mode=TwoWay}" />
+                                  SelectedIndex="{Binding App.Preferences.AcrylicTintIndex, Mode=TwoWay}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate x:DataType="models:LocalizedOption">
+                                    <TextBlock Text="{Binding Label}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
                     </Grid>
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4" IsEnabled="{Binding CanCustomizeAcrylic}">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4" IsVisible="{Binding CanCustomizeAcrylic}">
                         <StackPanel Grid.Column="0" VerticalAlignment="Center">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelTintOpacity}" />
                         </StackPanel>
@@ -89,7 +103,7 @@
                                 TickFrequency="10"
                                 Value="{Binding App.Preferences.AcrylicTintOpacity, Mode=TwoWay}" />
                     </Grid>
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4" IsEnabled="{Binding CanCustomizeAcrylic}">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4" IsVisible="{Binding CanCustomizeAcrylic}">
                         <StackPanel Grid.Column="0" VerticalAlignment="Center">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelMaterialOpacity}" />
                         </StackPanel>
@@ -106,10 +120,10 @@
 
             <Border Classes="ToolCard">
                 <StackPanel Classes="ToolCardContent">
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelLanguage}" />
-                            <TextBlock Classes="Caption" Text="{Binding CaptionLanguage}" />
+                            <TextBlock Classes="Caption" Text="{Binding CaptionLanguage}" TextWrapping="Wrap" />
                         </StackPanel>
                         <ComboBox Grid.Column="2"
                                   Width="200" VerticalAlignment="Center"
@@ -125,14 +139,30 @@
                 </StackPanel>
             </Border>
 
+            <Border Classes="ToolCard">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="{StaticResource FieldSpacing}">
+                    <StackPanel>
+                        <TextBlock FontWeight="SemiBold" Text="{Binding LabelRememberInputs}" />
+                        <TextBlock Classes="Caption" Text="{Binding CaptionRememberInputs}" TextWrapping="Wrap" />
+                        <ProgressBar Height="3" Margin="0,4,0,0" IsVisible="{Binding IsForgettingInputs}"
+                                     IsIndeterminate="{Binding IsForgettingInputs}" />
+                    </StackPanel>
+                    <ToggleSwitch Grid.Column="1" VerticalAlignment="Center"
+                                  OnContent="{lan:I18n Common.Status_On}" OffContent="{lan:I18n Common.Status_Off}"
+                                  IsEnabled="{Binding CanModifyStorageSettings}" AutomationProperties.AutomationId="SettingsRememberInputs"
+                                  AutomationProperties.Name="{Binding LabelRememberInputs}"
+                                  IsChecked="{Binding RememberInputs, Mode=TwoWay}" />
+                </Grid>
+            </Border>
+
             <TextBlock Classes="GroupHeader" Text="{Binding GroupNetwork}" />
 
             <Border Classes="ToolCard">
                 <StackPanel Classes="ToolCardContent">
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelConnectionTimeout}" />
-                            <TextBlock Classes="Caption" Text="{Binding CaptionConnectionTimeout}" />
+                            <TextBlock Classes="Caption" Text="{Binding CaptionConnectionTimeout}" TextWrapping="Wrap" />
                         </StackPanel>
                         <NumericUpDown Grid.Column="2"
                                        Minimum="1" Maximum="30"
@@ -196,16 +226,16 @@
             <Border Classes="ToolCard">
                 <StackPanel Classes="ToolCardContent">
                     <TextBlock FontWeight="SemiBold" Text="{Binding AboutTitle}" />
-                    <TextBlock Classes="Caption" Text="{Binding AboutDesc}" />
+                    <TextBlock Classes="Caption" Text="{Binding AboutDesc}" TextWrapping="Wrap" />
                 </StackPanel>
             </Border>
 
             <Border Classes="ToolCard">
                 <StackPanel Classes="ToolCardContent">
-                    <Grid ColumnDefinitions="200,*,Auto" Margin="0,4">
+                    <Grid ColumnDefinitions="*,16,Auto" Margin="0,4">
                         <StackPanel Grid.Column="0">
                             <TextBlock FontWeight="SemiBold" Text="{Binding LabelOpenLogs}" />
-                            <TextBlock Classes="Caption" Text="{Binding CaptionOpenLogs}" />
+                            <TextBlock Classes="Caption" Text="{Binding CaptionOpenLogs}" TextWrapping="Wrap" />
                         </StackPanel>
                         <Button Grid.Column="2" VerticalAlignment="Center"
                                 Command="{Binding OpenLogFolderCommand}"

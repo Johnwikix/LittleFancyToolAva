@@ -8,7 +8,7 @@ internal sealed class CascadedVideoFrameUpscaler(IVideoFrameUpscaler inner) : IV
     private CudaVideoContext? _cuda;
     private CudaVideoContext.CudaBuffer? _cudaIntermediate;
 
-    public bool SupportsCuda => inner is IVideoCudaUpscaler { SupportsCuda: true };
+    public bool SupportsCuda => Device.TensorRtDeviceId.HasValue && inner is IVideoCudaUpscaler { SupportsCuda: true };
     public void UpscaleCuda(CudaVideoFrame source, CudaVideoFrame destination, int scale, CancellationToken ct)
     {
         if (inner is not IVideoCudaUpscaler { SupportsCuda: true } gpu) throw new NotSupportedException();
@@ -16,7 +16,8 @@ internal sealed class CascadedVideoFrameUpscaler(IVideoFrameUpscaler inner) : IV
         if (scale == 2) { gpu.UpscaleCuda(source, destination, 2, ct); return; }
         if (scale != 4) throw new ArgumentOutOfRangeException(nameof(scale));
         VideoFrameUpscaler.ValidateSize(source.Width, source.Height, scale);
-        _cuda ??= new CudaVideoContext(Device.TensorRtDeviceId!.Value);
+        if (Device.TensorRtDeviceId is not { } ordinal) throw new NotSupportedException();
+        _cuda ??= new CudaVideoContext(ordinal);
         if (_cudaIntermediate == null || _cudaIntermediate.Frame.Width != source.Width * 2 || _cudaIntermediate.Frame.Height != source.Height * 2)
         {
             _cudaIntermediate?.Dispose();

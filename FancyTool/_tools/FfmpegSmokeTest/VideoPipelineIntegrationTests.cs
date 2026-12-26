@@ -127,7 +127,7 @@ internal static partial class Program
                 }
                 catch (OperationCanceledException) when (fault.Contains("cancel")) { }
                 catch (InvalidDataException ex) when (ex.Message == "pipeline-test-fault") { }
-                if (File.Exists(output) || Directory.GetFiles(workDir, $"*failure-{fault}*.tmp*").Length != 0)
+                if (File.Exists(output) || Directory.EnumerateFiles(workDir, ".ft-*.tmp*").Any())
                     throw new InvalidOperationException("Failed pipeline retained output");
                 service.TranscodeAsync(source, output, Options()).GetAwaiter().GetResult();
                 AssertInterpolated(service, output, 40, 16, .4, true);
@@ -158,7 +158,7 @@ internal static partial class Program
                 throw new InvalidOperationException("Tiled cancellation ignored");
             }
             catch (OperationCanceledException) { }
-            if (File.Exists(output) || Directory.GetFiles(workDir, "*active-tiled-cancel*.tmp*").Length != 0)
+            if (File.Exists(output) || Directory.EnumerateFiles(workDir, ".ft-*.tmp*").Any())
                 throw new InvalidOperationException("Tiled cancellation retained output");
             service.TranscodeAsync(large, output, options).GetAwaiter().GetResult();
             AssertInterpolated(service, output, 4, cudaInput ? 8 : 2, cudaInput ? 2 : .5, true);

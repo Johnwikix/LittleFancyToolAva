@@ -1,4 +1,3 @@
-using FancyToolAva.Models;
 using Microsoft.Extensions.Logging;
 
 namespace FancyToolAva.Services;
@@ -17,107 +16,108 @@ public sealed class FfmpegService : IFfmpegService
         ["aac", "libmp3lame", "libopus", "libvorbis", "flac", "ac3"];
 
     private readonly ILogger<FfmpegService> _logger;
-    private readonly object _lock = new();
+    private readonly object _gate = new();
+    private Task<bool>? _validation;
     private bool _disposed;
-    private bool _isAvailable;
-    private string? _lastError;
-    private string? _versionInfo;
-    private List<string> _availableVideoEncoders = [];
-    private List<string> _availableAudioEncoders = [];
+    private bool _available;
+    private string? _loadError;
+    private string? _version;
+    private IReadOnlyList<string> _video = [];
+    private IReadOnlyList<string> _audio = [];
 
     public event EventHandler<bool>? AvailabilityChanged;
-
-    public bool IsAvailable
-    {
-        get { lock (_lock) return _isAvailable; }
-        private set
-        {
-            bool changed;
-            lock (_lock) { changed = _isAvailable != value; _isAvailable = value; }
-            if (changed) AvailabilityChanged?.Invoke(this, value);
-        }
-    }
+    public bool IsAvailable { get { lock (_gate) return _available; } }
+    public IReadOnlyList<string> AvailableVideoEncoders { get { lock (_gate) return _video; } }
+    public IReadOnlyList<string> AvailableAudioEncoders { get { lock (_gate) return _audio; } }
+    public string? VersionInfo { get { lock (_gate) return _version; } }
 
     public string? LastError
     {
-        get { lock (_lock) return _lastError; }
-        private set { lock (_lock) _lastError = value; }
-    }
-
-    public IReadOnlyList<string> AvailableVideoEncoders
-    {
-        get { lock (_lock) return _availableVideoEncoders.AsReadOnly(); }
-    }
-
-    public IReadOnlyList<string> AvailableAudioEncoders
-    {
-        get { lock (_lock) return _availableAudioEncoders.AsReadOnly(); }
-    }
-
-    public string? VersionInfo
-    {
-        get { lock (_lock) return _versionInfo; }
-        private set { lock (_lock) _versionInfo = value; }
-    }
-
-    public FfmpegService(ILogger<FfmpegService> logger)
-    {
-        _logger = logger;
-        _ = Task.Run(async () =>
+        get
         {
-            try { await ValidateAsync().ConfigureAwait(false); }
-            catch (Exception ex) { _logger.LogWarning(ex, "Initial FFmpeg validation failed"); }
-        });
+            string? error;
+            lock (_gate) error = _loadError;
+            return error == null ? null : LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegLoadFailed", error);
+        }
     }
+
+    public FfmpegService(ILogger<FfmpegService> logger) => _logger = logger;
 
     public Task<bool> ValidateAsync(CancellationToken ct = default)
     {
-        if (_disposed) return Task.FromResult(false);
         ct.ThrowIfCancellationRequested();
-
-        bool ok = FFmpegNative.TryLoad(out Exception? loadError);
-        if (!ok)
+        lock (_gate)
         {
-            LastError = LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegLoadFailed", loadError!.Message);
-            lock (_lock) { _availableVideoEncoders.Clear(); _availableAudioEncoders.Clear(); }
-            IsAvailable = false;
-            _logger.LogWarning("Bundled FFmpeg failed to load: {Error}", loadError);
-            return Task.FromResult(false);
+            if (_disposed) return Task.FromResult(false);
+            // FFmpegNative 的加载结果在本进程内固定。共享首次枚举，取消某个等待者不影响其他页面。
+            _validation ??= Task.Run(ValidateOnce);
+            return _validation.WaitAsync(ct);
+        }
+    }
+
+    private bool ValidateOnce()
+    {
+        string? version = null;
+        IReadOnlyList<string> video = [], audio = [];
+        Exception? error = null;
+        try
+        {
+            if (FFmpegNative.TryLoad(out error))
+            {
+                version = FFmpegNative.GetVersionInfo();
+                (video, audio) = FFmpegNative.EnumerateEncoders();
+                if (video.Count == 0 && audio.Count == 0) (video, audio) = (FallbackVideoEncoders, FallbackAudioEncoders);
+            }
+        }
+        catch (Exception ex)
+        {
+            error = ex;
         }
 
-        string version = FFmpegNative.GetVersionInfo();
-        var (video, audio) = FFmpegNative.EnumerateEncoders();
-        if (video.Count == 0 && audio.Count == 0)
+        bool available = error == null && version != null;
+        EventHandler<bool>? changed;
+        lock (_gate)
         {
-            video = FallbackVideoEncoders;
-            audio = FallbackAudioEncoders;
+            if (_disposed) return false;
+            _loadError = error?.Message;
+            _version = version;
+            _available = available;
+            _video = Array.AsReadOnly(video.ToArray());
+            _audio = Array.AsReadOnly(audio.ToArray());
+            changed = AvailabilityChanged;
         }
-
-        lock (_lock)
+        if (available)
+            _logger.LogInformation("进程内 FFmpeg 已加载 {Version}，视频编码器 {Video}，音频编码器 {Audio}",
+                version, video.Count, audio.Count);
+        else
+            _logger.LogWarning(error, "进程内 FFmpeg 加载失败");
+        if (changed != null)
         {
-            _availableVideoEncoders = video.ToList();
-            _availableAudioEncoders = audio.ToList();
-            _versionInfo = version;
+            foreach (var notify in Delegate.EnumerateInvocationList(changed))
+            {
+                try { notify(this, available); }
+                catch (Exception ex) { _logger.LogWarning(ex, "FFmpeg 可用状态通知失败"); }
+            }
         }
-        LastError = null;
-        IsAvailable = true;
-        _logger.LogInformation("FFmpeg loaded in-process: {Version} video={Video} audio={Audio}",
-            VersionInfo, _availableVideoEncoders.Count, _availableAudioEncoders.Count);
-        return Task.FromResult(true);
+        return available;
     }
 
     public bool ValidateEncoder(string encoderName)
     {
-        lock (_lock)
+        lock (_gate)
         {
-            return _availableVideoEncoders.Contains(encoderName, StringComparer.OrdinalIgnoreCase)
-                || _availableAudioEncoders.Contains(encoderName, StringComparer.OrdinalIgnoreCase);
+            return _available && (_video.Contains(encoderName, StringComparer.OrdinalIgnoreCase)
+                || _audio.Contains(encoderName, StringComparer.OrdinalIgnoreCase));
         }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_gate)
+        {
+            _disposed = true;
+            _available = false;
+            AvailabilityChanged = null;
+        }
     }
 }

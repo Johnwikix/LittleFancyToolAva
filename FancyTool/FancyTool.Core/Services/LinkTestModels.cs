@@ -2,6 +2,19 @@ using System.Diagnostics;
 
 namespace FancyToolAva.Services;
 
+/// <summary>TCP、UDP 链路测试的共同运行契约，供调试页与命令行复用。</summary>
+public interface ILinkTestService : IDisposable
+{
+    bool IsRunning { get; }
+    event Action<LinkTestPhase>? PhaseChanged;
+    event Action<LinkTestSnapshot>? SnapshotUpdated;
+    event Action<LinkTestSummary>? Completed;
+    event Action<string>? Failed;
+    Task StartReceiverAsync(string bindAddress, int port);
+    Task StartSenderAsync(string targetAddress, int port, LinkTestOptions options);
+    Task StopAsync();
+}
+
 /// <summary>
 /// 链路测试（带宽 / 丢包率）传输参数。
 /// </summary>
@@ -94,6 +107,7 @@ internal sealed class LinkTestSnapshotTracker
     private readonly double _snapshotIntervalSec;
     private long _firstTicks = -1;
     private long _lastEmitTicks;
+    private long _endTicks = -1;
     private long _totalBytes;
     private long _totalPackets;
 
@@ -124,13 +138,17 @@ internal sealed class LinkTestSnapshotTracker
         _totalBytes -= byteCount;
     }
 
+    /// <summary>统计只覆盖传输时间，不包括 FIN-ACK 等待和回执重发。</summary>
+    public void Stop() => _endTicks = Stopwatch.GetTimestamp();
+
     /// <summary>自首个字节以来的有效传输秒数；尚无数据时为 0。</summary>
     public double ElapsedSec
     {
         get
         {
             if (_firstTicks < 0) return 0;
-            return Math.Max(0, Stopwatch.GetTimestamp() - _firstTicks) / (double)Stopwatch.Frequency;
+            long end = _endTicks >= 0 ? _endTicks : Stopwatch.GetTimestamp();
+            return Math.Max(0, end - _firstTicks) / (double)Stopwatch.Frequency;
         }
     }
 
@@ -164,7 +182,14 @@ internal sealed class LinkTestSnapshotTracker
     }
 
     /// <summary>累计平均速率（字节/秒）。</summary>
-    public double AvgBps => ElapsedSec > 0 ? _totalBytes / ElapsedSec : 0;
+    public double AvgBps
+    {
+        get
+        {
+            double seconds = ElapsedSec;
+            return seconds > 0 ? _totalBytes / seconds : 0;
+        }
+    }
 
     private long _windowStartBytes;
 }

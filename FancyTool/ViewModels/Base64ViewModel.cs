@@ -1,60 +1,53 @@
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Algorithms;
-using FancyToolAva.Algorithms.Encryption;
 using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public partial class Base64ViewModel : TextToolViewModelBase, IViewState
 {
-    public partial class Base64ViewModel : ViewModelBase, IViewState
+    private readonly Base64Encryption _encryption = new();
+
+    public Base64ViewModel(IViewStateService viewStateService, INotificationService notifications)
+        : base(notifications) => viewStateService.Register(this);
+
+    string IViewState.ViewName => "base64View";
+
+    object IViewState.CaptureState() => new Base64ViewState { InputText = InputText };
+
+    void IViewState.RestoreState(object state)
     {
-        private readonly IEncryptionCode _encryption;
-        public string InputText
+        if (state is Base64ViewState s)
         {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string OutputText
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        string IViewState.ViewName => "base64View";
-
-        public Base64ViewModel(IViewStateService viewStateService)
-        {
-            _encryption = new Base64Encryption();
-            viewStateService.Register(this);
+            InputText = s.InputText;
+            OutputText = string.Empty;
         }
+    }
 
-        object IViewState.CaptureState() => new Base64ViewState
-        {
-            InputText = InputText
-        };
+    protected override void NotifyCommands()
+    {
+        EncodeCommand.NotifyCanExecuteChanged();
+        DecodeCommand.NotifyCanExecuteChanged();
+    }
 
-        void IViewState.RestoreState(object state)
-        {
-            if (state is Base64ViewState s)
-            {
-                InputText = s.InputText;
-            }
-        }
+    [RelayCommand(CanExecute = nameof(CanUseInput))]
+    private Task Encode()
+    {
+        if (!CanUseInput()) return Task.CompletedTask;
+        string input = InputText;
+        return RunWorkerAsync(() => _encryption.Encrypt(input), result => OutputText = result, "Base64.Msg_EncodeFailed");
+    }
 
-        [RelayCommand]
-        private void Encode()
+    [RelayCommand(CanExecute = nameof(CanUseOutput))]
+    private Task Decode()
+    {
+        if (!CanUseOutput()) return Task.CompletedTask;
+        string input = OutputText;
+        return RunWorkerAsync(() => _encryption.Decrypt(input), result =>
         {
-            if (string.IsNullOrEmpty(InputText)) return;
-            OutputText = _encryption.Encrypt(InputText);
-        }
-
-        [RelayCommand]
-        private void Decode()
-        {
-            if (string.IsNullOrEmpty(OutputText)) return;
-            InputText = _encryption.Decrypt(OutputText);
-        }
+            if (result.Length == 0) Notifications.ShowWarn(LocalizationRegistry.Get("Base64.Msg_DecodeFailed"));
+            else InputText = result;
+        }, "Base64.Msg_DecodeFailed", warn: true);
     }
 }

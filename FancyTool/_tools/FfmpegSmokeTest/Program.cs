@@ -72,6 +72,7 @@ internal static partial class Program
         if (args.Contains("--hdr-only")) return RunHdrCases(svc, workDir);
         if (args.Contains("--pipeline-benchmark")) return RunVideoPipelineBenchmark(workDir, args);
         if (args.Contains("--pipeline-cuda")) return RunCudaVideoTests(workDir);
+        if (args.Contains("--pipeline-cuda-sr")) return RunCudaVideoTests(workDir, srOnly: true);
         if (args.Contains("--pipeline-cpu")) return RunVideoPipelineCpuTests(workDir);
         if (args.Contains("--pipeline-adapters")) return RunVideoGpuAdapters(workDir, args);
         if (args.Contains("--pipeline-pixel-stages")) return RunGpuPixelStages(workDir);
@@ -109,6 +110,18 @@ internal static partial class Program
         if (args.Contains("--sr-only")) return RunSuperResolutionWithDispatcher(sample, workDir, args);
         if (args.Contains("--interpolation-only")) return RunInterpolationCases(sample, workDir);
         if (args.Contains("--editing-only")) return RunEditingCases(svc, sample, workDir);
+        if (args.Contains("--rates-only"))
+        {
+            RunFrameRateCases(svc, workDir);
+            Console.WriteLine($"Frame rate tests: {_runCount} cases, {_failures} failures");
+            return _failures == 0 ? 0 : 1;
+        }
+        if (args.Contains("--integrity-only"))
+        {
+            RunIntegrityCases(svc, sample, workDir);
+            Console.WriteLine($"Integrity smoke tests: {_runCount} cases, {_failures} failures");
+            return _failures == 0 ? 0 : 1;
+        }
         if (args.Contains("--concat-only"))
         {
             RunConcatCases(svc, sample, workDir);
@@ -239,6 +252,9 @@ internal static partial class Program
         // 3c. 流复制（双流 remux / 单侧混合 / 关键帧近似裁剪 / 容器预检 / 互斥守卫）
         RunCopyCases(svc, sample, workDir);
 
+        RunIntegrityCases(svc, sample, workDir);
+        RunFrameRateCases(svc, workDir);
+
         // 4. 硬件编码尝试（驱动相关，失败记 SKIP 不算代码回归）
         foreach ((string name, HardwareBackend hw) in new[]
                  {
@@ -312,7 +328,7 @@ internal static partial class Program
             _runCount++;
             _failures++;
             _failedNames.Add(name);
-            Console.WriteLine($"  [{name}] FAIL: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
+            Console.WriteLine($"  [{name}] FAIL: {ex}");
         }
     }
 
@@ -362,11 +378,12 @@ internal static partial class Program
         _ => "mp4",
     };
 
-    /// <summary>直写最小 AVI（BGR24 rawvideo + PCM16 单声道正弦），供烟测自包含生成输入。</summary>
-    private static void WriteTestAvi(string path, int width, int height, int fps, double seconds, bool whitePatch = false)
+    /// <summary>直写最小 AVI（BGR24 rawvideo + PCM16 正弦），供烟测自包含生成输入。</summary>
+    private static void WriteTestAvi(string path, int width, int height, int fps, double seconds, bool whitePatch = false,
+        int channels = 1, int sampleRate = 44100)
     {
         int frames = (int)(fps * seconds);
-        int sampleRate = 44100;
+        int blockAlign = channels * sizeof(short);
         int totalAudioSamples = (int)(sampleRate * seconds);
         int stride = (width * 3 + 3) & ~3;
         int frameBytes = stride * height;
@@ -415,7 +432,7 @@ internal static partial class Program
         fourcc("avih");
         w.Write(56);
         w.Write((uint)(1_000_000 / fps));           // microsec per frame
-        w.Write((uint)(frameBytes * fps + sampleRate * 2)); // max bytes/sec approx
+        w.Write((uint)(frameBytes * fps + sampleRate * blockAlign)); // max bytes/sec approx
         w.Write(0u);                                // padding
         w.Write(0x10u);                             // AVIF_HASINDEX
         w.Write((uint)frames);
@@ -462,18 +479,18 @@ internal static partial class Program
         w.Write(0u);
         w.Write(1u); w.Write((uint)sampleRate);
         w.Write(0u); w.Write((uint)totalAudioSamples);
-        w.Write((uint)sampleRate * 2);
+        w.Write((uint)(sampleRate * blockAlign));
         w.Write(0xFFFFFFFF);
-        w.Write(2u);                                // sample size (bytes)
+        w.Write((uint)blockAlign);
         w.Write((ushort)0); w.Write((ushort)0); w.Write((ushort)0); w.Write((ushort)0);
 
         fourcc("strf");
         w.Write(16);
         w.Write((ushort)1);                         // PCM
-        w.Write((ushort)1);                         // mono
+        w.Write((ushort)channels);
         w.Write(sampleRate);
-        w.Write(sampleRate * 2);
-        w.Write((ushort)2);
+        w.Write(sampleRate * blockAlign);
+        w.Write((ushort)blockAlign);
         w.Write((ushort)16);
 
         // ── movi ──
@@ -493,9 +510,11 @@ internal static partial class Program
             if (take > 0)
             {
                 off = (uint)(ms.Position - moviStart);
-                int bytes = take * 2;
+                int bytes = take * blockAlign;
                 fourcc("01wb"); w.Write((uint)bytes);
-                for (int i = 0; i < take; i++) w.Write(audio[audioSent + i]);
+                for (int i = 0; i < take; i++)
+                    for (int channel = 0; channel < channels; channel++)
+                        w.Write((short)(audio[audioSent + i] / (channel + 1)));
                 audioSent += take;
                 idx.Add(("01wb", off, (uint)bytes));
             }

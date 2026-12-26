@@ -3,8 +3,7 @@ using System.Net;
 namespace FancyToolAva.Services
 {
     /// <summary>
-    /// 绑定端点（地址 + 端口）。服务层用它决定实际绑定的地址，页面层用它判定会话之间的冲突；
-    /// 两边走同一个解析，避免"判定的地址"和"实际绑定的地址"不是同一个。
+    /// 绑定端点（地址 + 端口）。页面用合法地址预判会话冲突，实际收发始终先严格校验。
     /// </summary>
     public readonly struct BindEndpoint : IEquatable<BindEndpoint>
     {
@@ -17,11 +16,27 @@ namespace FancyToolAva.Services
             Port = port;
         }
 
-        /// <summary>TCP 绑定端点：地址无法解析时回退环回地址，与 <c>TcpServerService</c> 现状一致。</summary>
+        /// <summary>预判 TCP 端点，旧存档中的空地址按环回地址处理。实际监听不使用此回退。</summary>
         public static BindEndpoint ForTcp(string? address, int port) => new(Resolve(address, IPAddress.Loopback), port);
 
-        /// <summary>UDP 绑定端点：地址无法解析时回退任意地址，与 <c>UdpService</c> 现状一致。</summary>
+        /// <summary>预判 UDP 端点，旧存档中的空地址按任意地址处理。实际监听不使用此回退。</summary>
         public static BindEndpoint ForUdp(string? address, int port) => new(Resolve(address, IPAddress.Any), port);
+
+        /// <summary>实际绑定和发送前必须校验。不能因地址拼写错误改发给本机或扩大监听范围。</summary>
+        internal static IPAddress RequireAddress(string? address)
+        {
+            if (!IPAddress.TryParse(address, out var parsed))
+                throw new ArgumentException(LocalizationRegistry.Get("Session.Msg_InvalidAddress"), nameof(address));
+            return parsed;
+        }
+
+        internal static bool IsMulticastAddress(string? address)
+        {
+            if (!IPAddress.TryParse(address, out var ip)) return false;
+            if (ip.IsIPv6Multicast) return true;
+            Span<byte> bytes = stackalloc byte[4];
+            return ip.TryWriteBytes(bytes, out _) && bytes[0] is >= 224 and <= 239;
+        }
 
         private static IPAddress Resolve(string? address, IPAddress fallback)
             => IPAddress.TryParse(address, out var parsed) ? parsed : fallback;
@@ -50,7 +65,7 @@ namespace FancyToolAva.Services
 
         public override int GetHashCode() => HashCode.Combine(Address, Port);
 
-        public override string ToString() => $"{Address}:{Port}";
+        public override string ToString() => new IPEndPoint(Address, Port).ToString();
     }
 
     /// <summary>会话之间的端点冲突规则。传入的集合只应包含运行中或启动中的会话。</summary>

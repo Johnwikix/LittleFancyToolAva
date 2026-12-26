@@ -264,3 +264,9 @@
 - 验证：`dotnet build -c Debug` 0 警告 0 错误；`obj/project.assets.json` 无 chtchsconv，bin（Debug 与 msix）输出无 ChineseConverter.dll（旧残留已清理）；`dotnet run --project FancyTool/_tools/LyricsSmokeTest -- formats .qa/lyrics/formats` 全部 PASS（10 项，覆盖 ToSC 匹配路径、GBK 与日文分词）。AI 模型许可同日复核：RIFE 4.25 系经上游 README 确认 MIT、Qwen3-ASR/Aligner ONNX 为 Apache-2.0、RealESRGAN BSD-3、ClearRealityV1 Apache-2.0，商用收费均无限制。
 - 修复商店包接受验证失败：`Package.appxmanifest` 与 `Package.StoreAssociation.xml` 的 PublisherDisplayName 由 `FancyTool` 改为账号发布者显示名 `Sennpai Studio`（Identity/Name 与 Publisher CN 未动），清单内加注释说明该值必须与 Partner Center 账号一致。
 - 验证：`dotnet run --project FancyTool/_tools/LicenseSmokeTest -- .qa/msix-publisher-2026-10-31` 23 项全部 PASS（退出码 0，含包身份与商店许可门控全矩阵）；门控代码 `StoreAppIdentity` 仅校验 PackageName/PackageFamilyName，不受本次改动影响。
+
+## 2026-12-26
+
+- 重构桌面首页、导航和退出收尾。改为按需创建工具，支持分类与搜索，修复紧凑窗口选择、页面打开失败恢复、首次安装提示以及状态保存冲突。输入默认不落盘，文件密钥加密前提供备份确认。
+- 修复文件、图片和音视频输出覆盖、队列续做、目录比较、模型迁移与文本往返问题。完善通信会话启停、日志限额、转码时间轴、CLI 错误处理及 Windows、MSIX、Debian 打包。
+- 托管和 NativeAOT 桌面各 79 项通过，常规和紧凑实窗各 56 项，导航各 4 项。免安装 CLI 107 项通过。视频矩阵 160 项通过，QSV 和 AMF 两项因设备跳过。安装包、未签名 MSIX 和托管 .deb 已构建核对。验证范围和限制见[综合报告](fancy-review-2026-12-26.md)。

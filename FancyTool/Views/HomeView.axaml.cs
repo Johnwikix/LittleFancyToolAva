@@ -1,24 +1,16 @@
 using Avalonia.Controls;
-using FancyToolAva.Models;
+using Avalonia.Controls.Primitives;
 
-namespace FancyToolAva.Views
+namespace FancyToolAva.Views;
+
+public partial class HomeView : UserControl
 {
-    public partial class HomeView : UserControl
-    {
-        public HomeView()
-        {
-            InitializeComponent();
-        }
+    public HomeView() => InitializeComponent();
 
-        private void OnToolSelectionChanged(object? sender, SelectionChangedEventArgs e)
-        {
-            if (e.AddedItems.Count > 0 && e.AddedItems[0] is PageNavigationItem item)
-            {
-                if (DataContext is ViewModels.HomeViewModel vm)
-                    vm.NavigateToToolCommand.Execute(item);
-                if (sender is ListBox lb)
-                    lb.SelectedItem = null;
-            }
-        }
+    private void OnToolGridSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        // 按导航栏占用后的实际内容宽度排版，较窄时为英文工具名称留出换行空间。
+        if (sender is UniformGrid panel)
+            panel.Columns = Math.Clamp((int)(e.NewSize.Width / 268), 1, 4);
     }
 }

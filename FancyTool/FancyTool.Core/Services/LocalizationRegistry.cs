@@ -45,13 +45,8 @@ namespace FancyToolAva.Services
         {
             if (!string.IsNullOrWhiteSpace(storedLanguage))
             {
-                try
-                {
-                    return new CultureInfo(storedLanguage);
-                }
-                catch
-                {
-                }
+                var option = Available.Find(x => string.Equals(x.Culture, storedLanguage, StringComparison.OrdinalIgnoreCase));
+                if (option != null) return CultureInfo.GetCultureInfo(option.Culture);
             }
 
             var ui = CultureInfo.CurrentUICulture.Name;

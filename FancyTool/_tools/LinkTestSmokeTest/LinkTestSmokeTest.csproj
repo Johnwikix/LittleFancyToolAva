@@ -7,4 +7,7 @@
   </PropertyGroup>
   <Import Project="../../WindowsInference.props" />
   <ItemGroup><ProjectReference Include="../../FancyToolAva.csproj" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Headless" Version="12.1.0" />
+  </ItemGroup>
 </Project>

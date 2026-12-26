@@ -194,12 +194,92 @@ internal static class Program
             Check(p.Codec == "aac", $"codec: {p.Codec}");
         });
 
+        Run("preserve-neighbor-and-complete-after-commit", () =>
+        {
+            string output = Out("commit.flac");
+            string neighbor = output + ".tmp";
+            File.WriteAllText(neighbor, "keep");
+            File.WriteAllText(output, "old");
+            int completed = 0;
+            var progress = new InlineProgress(value =>
+            {
+                if (value < 1) return;
+                completed++;
+                Check(new FileInfo(output).Length > 3, "completion reported before commit");
+            });
+            svc.ConvertAsync(sine, output, new AudioConvertOptions { Format = AudioConvertFormat.Flac }, progress)
+                .GetAwaiter().GetResult();
+            Check(completed == 1, $"completed {completed} times");
+            Check(File.ReadAllText(neighbor) == "keep", "overwrote neighboring file");
+        });
+
+        Run("audio-no-overwrite", () =>
+        {
+            string output = Out("protected.flac");
+            File.WriteAllText(output, "keep");
+            try
+            {
+                svc.ConvertAsync(sine, output, new AudioConvertOptions { Format = AudioConvertFormat.Flac, OverwriteOutput = false })
+                    .GetAwaiter().GetResult();
+                throw new InvalidOperationException("existing output was overwritten");
+            }
+            catch (IOException) { }
+            Check(File.ReadAllText(output) == "keep", "lost original output");
+        });
+
+        Run("audio-truncated-packet-preserves-output", () =>
+        {
+            string truncated = Out("truncated.wav");
+            WriteSineWav(truncated, 44100, 2, 1);
+            using (var stream = File.OpenWrite(truncated)) stream.SetLength(stream.Length / 2 + 2);
+            string output = Out("truncated.flac");
+            File.WriteAllText(output, "keep");
+            try { svc.ConvertAsync(truncated, output, new AudioConvertOptions { Format = AudioConvertFormat.Flac }).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException) { }
+            Check(File.ReadAllText(output) == "keep", "corrupt packet replaced existing output");
+        });
+
+        Run("audio-empty-input-preserves-output", () =>
+        {
+            string empty = Out("empty.wav");
+            WriteSineWav(empty, 44100, 2, 0);
+            string output = Out("empty.flac");
+            File.WriteAllText(output, "keep");
+            try { svc.ConvertAsync(empty, output, new AudioConvertOptions { Format = AudioConvertFormat.Flac }).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException) { }
+            Check(File.ReadAllText(output) == "keep", "empty stream replaced existing file");
+        });
+
+        Run("audio-cancel-before-commit-and-retry", () =>
+        {
+            string output = Out("cancel.flac");
+            File.WriteAllText(output, "keep");
+            var initial = Directory.GetFiles(workDir).Order().ToArray();
+            using var source = new CancellationTokenSource();
+            var progress = new InlineProgress(p => { if (p >= 0.5) source.Cancel(); });
+            try
+            {
+                svc.ConvertAsync(sine, output, new AudioConvertOptions { Format = AudioConvertFormat.Flac }, progress, source.Token)
+                    .GetAwaiter().GetResult();
+                throw new InvalidOperationException("Cancellation was ignored");
+            }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
+            Check(File.ReadAllText(output) == "keep", "lost existing file on cancel");
+            Check(Directory.GetFiles(workDir).Order().SequenceEqual(initial), "temporary output left on cancel");
+            ConvertAndVerify(svc, sine, output, AudioConvertFormat.Flac, "flac", 1800);
+        });
+
         Console.WriteLine($"----\nruns={_runs} failures={_failures}");
         if (_failures > 0) return 3;
         Console.WriteLine("ALL PASS");
         return 0;
 
         string Out(string name) => Path.Combine(workDir, name);
+    }
+
+    private sealed class InlineProgress(Action<double> report) : IProgress<double>
+    {
+        public void Report(double value) => report(value);
     }
 
     private static void Run(string name, Action run)

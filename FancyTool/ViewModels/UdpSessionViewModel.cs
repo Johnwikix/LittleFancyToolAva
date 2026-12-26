@@ -1,6 +1,5 @@
 using System.Net;
 using System.Text;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -52,7 +51,7 @@ namespace FancyToolAva.ViewModels
             string name = IsMulticast
                 ? $"{local} → {LocalizationRegistry.Get("Udp.Label_MulticastSummary", MulticastAddress, MulticastPort)}"
                 : $"{local} → {RemoteAddress}:{RemotePort}";
-            SetProperty(ref _displayName, name, nameof(DisplayName));
+            if (SetProperty(ref _displayName, name, nameof(DisplayName)) && IsRunning) StatusDetail = name;
         }
 
         protected override string NotActiveMessageKey => "Udp.Msg_NotStarted";
@@ -66,7 +65,7 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value))
+                if (value is 0 or 1 && CanStart && SetProperty(ref field, value))
                 {
                     OnPropertyChanged(nameof(IsMulticast));
                     RefreshDisplayName();
@@ -176,13 +175,13 @@ namespace FancyToolAva.ViewModels
         {
             RestoreId(state.Id);
             ModeIndex = state.ModeIndex == 1 ? 1 : 0;
-            LocalAddress = state.LocalAddress;
-            LocalPort = state.LocalPort;
-            MulticastAddress = state.MulticastAddress;
-            MulticastPort = state.MulticastPort;
-            RemoteAddress = state.RemoteAddress;
-            RemotePort = state.RemotePort;
-            SendText = state.SendText;
+            LocalAddress = state.LocalAddress ?? string.Empty;
+            LocalPort = state.LocalPort ?? string.Empty;
+            MulticastAddress = state.MulticastAddress ?? string.Empty;
+            MulticastPort = state.MulticastPort ?? string.Empty;
+            RemoteAddress = state.RemoteAddress ?? string.Empty;
+            RemotePort = state.RemotePort ?? string.Empty;
+            SendText = state.SendText ?? string.Empty;
             IsHexSend = state.IsHexSend;
             IsHexDisplay = state.IsHexDisplay;
             PollInterval = state.PollInterval <= 0 ? 1000 : state.PollInterval;
@@ -210,20 +209,24 @@ namespace FancyToolAva.ViewModels
         }
 
         /// <summary>组播发往组播地址与组播端口；普通模式发往远程地址与端口。</summary>
-        private (string Address, int Port) ResolveTarget()
+        private bool TryResolveTarget(out string address, out int port)
         {
-            if (IsMulticast)
+            address = IsMulticast ? MulticastAddress : RemoteAddress;
+            if (!int.TryParse(IsMulticast ? MulticastPort : RemotePort, out port) || port is < 1 or > 65535)
             {
-                int port = int.TryParse(MulticastPort, out int multicast) ? multicast
-                    : int.TryParse(LocalPort, out int local) ? local
-                    : 0;
-                return (MulticastAddress, port);
+                _notificationService.ShowWarn(LocalizationRegistry.Get("Udp.Msg_InvalidRemotePort"));
+                return false;
             }
-
-            return (RemoteAddress, int.TryParse(RemotePort, out int remote) ? remote : 9090);
+            if (IsMulticast ? !BindEndpoint.IsMulticastAddress(address) : !IPAddress.TryParse(address, out _))
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get(IsMulticast
+                    ? "Udp.Msg_InvalidMulticast" : "Session.Msg_InvalidAddress"));
+                return false;
+            }
+            return true;
         }
 
-        public override async Task SendManualAsync()
+        protected override async Task SendManualCoreAsync()
         {
             if (string.IsNullOrEmpty(SendText)) return;
             if (!IsActive)
@@ -232,24 +235,29 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
-            var (address, port) = ResolveTarget();
+            if (!TryResolveTarget(out var address, out var port)) return;
+            int generation = ConnectionGeneration;
             try
             {
-                await _service.SendAsync(SendText, IsHexSend, address, port).ConfigureAwait(false);
+                await _service.SendAsync(SendText, IsHexSend, address, port, ShutdownToken);
             }
             catch (Exception ex)
             {
-                var errMsg = LocalizationRegistry.Get("Udp.Msg_SendFail", ex.Message);
-                Log.Enqueue(LogKind.Error, errMsg);
-                RaiseFault(errMsg);
+                ReportSendFailure(generation, "Udp.Msg_SendFail", ex);
             }
         }
 
-        protected override Func<Task> CreatePollingSender()
+        protected override Func<CancellationToken, ValueTask<bool>>? CreatePollingSender()
         {
             // 目标在开始时确定：之后修改远程或组播端口不影响进行中的定时发送，要换目标就停止后重新开始。
-            var (address, port) = ResolveTarget();
-            return () => _service.SendAsync(SendText, IsHexSend, address, port);
+            if (!TryResolveTarget(out var address, out var port)) return null;
+            string text = SendText;
+            bool hex = IsHexSend;
+            return async ct =>
+            {
+                await _service.SendAsync(text, hex, address, port, ct).ConfigureAwait(false);
+                return true;
+            };
         }
 
         private void OnBytesReceived(byte[] bytes) => OnReceived(bytes);
@@ -260,46 +268,58 @@ namespace FancyToolAva.ViewModels
 
         private void OnConnectionStateChanged(object? sender, ConnectionEventArgs e)
         {
-            Dispatcher.UIThread.Post(() =>
+            DispatchConnectionEvent(() =>
             {
                 switch (e.Type)
                 {
                     case ConnectionEventType.Connected:
-                        IsRunning = true;
+                        if (!_service.IsRunning) return;
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Disconnected:
+                        if (_service.IsRunning) return;
                         IsRunning = false;
-                        IsPolling = false;
                         CancelPolling();
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Lost:
+                        if (_service.IsRunning) return;
                         IsRunning = false;
-                        IsPolling = false;
                         CancelPolling();
                         Log.Append(LogKind.Error, e.Message);
                         break;
                     case ConnectionEventType.Error:
-                        ConnectionStatus = ConnectionStatus.Error;
+                        if (!IsRunning) ConnectionStatus = ConnectionStatus.Error;
                         Log.Append(LogKind.Error, e.Message);
                         break;
                 }
             });
         }
 
-        [RelayCommand]
+        protected override void NotifyConnectionCommands()
+        {
+            StartCommand.NotifyCanExecuteChanged();
+            StopCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(CanStart), AllowConcurrentExecutions = true)]
         private async Task Start()
         {
+            if (!CanStart) return;
             if (!int.TryParse(LocalPort, out int localPort) || localPort < 1 || localPort > 65535)
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Udp.Msg_InvalidLocalPort"));
                 return;
             }
 
+            if (!IPAddress.TryParse(LocalAddress, out _))
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get("Session.Msg_InvalidAddress"));
+                return;
+            }
             string? multicastAddress = IsMulticast ? MulticastAddress : null;
             int? multicastPort = IsMulticast && int.TryParse(MulticastPort, out int multicast) ? multicast : null;
-            if (IsMulticast && !string.IsNullOrEmpty(multicastAddress) && !IPAddress.TryParse(multicastAddress, out _))
+            if (IsMulticast && !BindEndpoint.IsMulticastAddress(multicastAddress))
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Udp.Msg_InvalidMulticast"));
                 return;
@@ -315,38 +335,18 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
-            int timeoutSec = Math.Max(1, _app.Preferences.ConnectionTimeoutSec);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-
-            try
+            string address = LocalAddress;
+            await StartConnectionAsync(_app.Preferences.ConnectionTimeoutSec, async ct =>
             {
-                ConnectionStatus = ConnectionStatus.Connecting;
-                await _service.StartAsync(LocalAddress, localPort, multicastAddress, multicastPort, cts.Token);
-                IsRunning = true;
-            }
-            catch (OperationCanceledException)
-            {
-                IsRunning = false;
-                ConnectionStatus = ConnectionStatus.Idle;
-                var timeoutMsg = LocalizationRegistry.Get("Udp.Msg_StartTimeout", timeoutSec);
-                Log.Append(LogKind.Warn, timeoutMsg);
-                RaiseFault(timeoutMsg);
-            }
-            catch (Exception ex)
-            {
-                IsRunning = false;
-                ConnectionStatus = ConnectionStatus.Error;
-                var failMsg = LocalizationRegistry.Get("Udp.Msg_StartFail", ex.Message);
-                Log.Append(LogKind.Error, failMsg);
-                RaiseFault(failMsg);
-            }
+                await _service.StartAsync(address, localPort, multicastAddress, multicastPort, ct);
+                return _service.IsRunning;
+            }, running => IsRunning = running, "Udp.Msg_StartTimeout", "Udp.Msg_StartFail");
         }
 
-        [RelayCommand]
+        [RelayCommand(CanExecute = nameof(IsStartingOrActive))]
         private void Stop()
         {
-            CancelPolling();
-            IsPolling = false;
+            CancelConnection();
             _service.Stop();
             IsRunning = false;
         }
@@ -354,12 +354,15 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private async Task SaveData()
         {
-            await LogFileHelper.SaveAsync(Log, _fileDialogService, _notificationService, "Udp");
+            await SaveSessionLogAsync(_fileDialogService, "Udp");
         }
+
+        protected override Task StopTransportAsync() => _service.StopAsync();
 
         public override void Shutdown()
         {
             base.Shutdown();
+            IsRunning = false;
             _service.BytesReceived -= OnBytesReceived;
             _service.DataSent -= OnDataSent;
             _service.StatusChanged -= OnStatusChanged;

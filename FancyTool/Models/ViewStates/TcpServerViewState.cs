@@ -4,7 +4,7 @@ namespace FancyToolAva.Models.ViewStates;
 /// TCP 调试页面状态（v2）：保存多个会话、当前选中会话与页面级设置。
 /// 旧的 v1 扁平字段保留用于迁移，读到即转换为单会话。
 /// </summary>
-public class TcpServerViewState
+public sealed record TcpServerViewState
 {
     public int SchemaVersion { get; set; } = 2;
 
@@ -35,7 +35,7 @@ public class TcpServerViewState
     public int SendCount { get; set; } = 1;
 }
 
-public class TcpSessionViewState
+public sealed record TcpSessionViewState
 {
     public string Id { get; set; } = string.Empty;
     public int ModeIndex { get; set; }

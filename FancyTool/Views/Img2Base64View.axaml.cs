@@ -2,16 +2,12 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Platform.Storage;
 using FancyToolAva.ViewModels;
+using FancyToolAva.Utils;
 
 namespace FancyToolAva.Views;
 
 public partial class Img2Base64View : UserControl
 {
-    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff"
-    };
-
     public Img2Base64View()
     {
         InitializeComponent();
@@ -69,5 +65,5 @@ public partial class Img2Base64View : UserControl
     }
 
     private static bool IsImageFile(string path)
-        => ImageExtensions.Contains(Path.GetExtension(path));
+        => BatchInputFormats.Image.Contains(Path.GetExtension(path));
 }

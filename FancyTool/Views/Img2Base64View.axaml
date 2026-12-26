@@ -27,7 +27,7 @@
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
                         <TextBlock Grid.Row="0" Classes="Caption"
-                                   Text="{Binding ImagePath}"
+                                   Text="{Binding DisplayPath}" ToolTip.Tip="{Binding DisplayPath}"
                                    TextTrimming="CharacterEllipsis"
                                    Margin="0,0,0,8" />
                         <Border Grid.Row="1" Classes="ToolCardTight"
@@ -35,10 +35,18 @@
                                 DragDrop.DragEnter="OnDragEnter"
                                 DragDrop.DragOver="OnDragOver"
                                 DragDrop.Drop="OnDrop">
-                            <Image Source="{Binding ImagePreview}" Stretch="Uniform" />
+                            <Grid>
+                                <TextBlock IsVisible="{Binding !HasPreview}" Text="{lan:I18n Img2Base64.Hint_Drop}"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Classes="Caption" TextWrapping="Wrap" TextAlignment="Center" />
+                                <Image Source="{Binding ImagePreview}" Stretch="Uniform" />
+                                <ProgressBar IsVisible="{Binding IsBusy}" IsIndeterminate="{Binding IsBusy}"
+                                             Height="4" VerticalAlignment="Bottom" />
+                            </Grid>
                         </Border>
                     </Grid>
                     <StackPanel Grid.Row="2" Classes="ActionBar" Margin="16,0,16,12">
+                        <Button Command="{Binding CancelCommand}" IsVisible="{Binding IsBusy}" Content="{lan:I18n Common.Button_Cancel}" />
                         <Button Command="{Binding EncodeCommand}" Classes="Primary" Content="{lan:I18n Img2Base64.Button_Encode}" />
                     </StackPanel>
                 </Grid>
@@ -48,17 +56,15 @@
                 <Grid RowDefinitions="Auto,*,Auto,Auto,Auto,Auto">
                     <TextBlock Grid.Row="0" Classes="SectionHeader" Text="{lan:I18n Img2Base64.Group_Input}"
                                Margin="16,12,16,8" />
-                    <TextBox Grid.Row="1"
-                             Margin="16,0,16,8"
-                             AcceptsReturn="True" TextWrapping="Wrap"
-                             FontFamily="{StaticResource MonoFontFamily}"
-                             Text="{Binding Base64Input, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                             PlaceholderText="{lan:I18n Img2Base64.Placeholder_Paste}" />
-                    <StackPanel Grid.Row="2" Classes="ActionBar" Margin="16,0,16,4">
-                        <Button Command="{Binding DecodeCommand}" Classes="Danger" Content="{lan:I18n Img2Base64.Button_Decode}" />
+                    <Grid Grid.Row="1" IsEnabled="{Binding !IsBusy}" Margin="16,0,16,8">
+                        <controls:TextToolEditor DataContext="{Binding Input}"
+                                                 AutomationProperties.Name="{lan:I18n Img2Base64.Group_Input}" />
+                    </Grid>
+                    <WrapPanel Grid.Row="2" HorizontalAlignment="Right" ItemSpacing="6" LineSpacing="4" Margin="16,0,16,4">
+                        <Button Command="{Binding DecodeCommand}" Classes="Primary" Content="{lan:I18n Img2Base64.Button_Decode}" />
                         <Button Command="{Binding DecodeFromClipboardCommand}" Classes="Quiet" Content="{lan:I18n Img2Base64.Button_DecodeClipboard}" />
                         <Button Command="{Binding DecodeFromFileCommand}" Classes="Quiet" Content="{lan:I18n Img2Base64.Button_DecodeFile}" />
-                    </StackPanel>
+                    </WrapPanel>
 
                     <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="16,12,16,4">
                         <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n Img2Base64.Group_Output}" />
@@ -71,9 +77,12 @@
                             MinHeight="60" MaxHeight="120" ClipToBounds="True">
                         <ScrollViewer HorizontalScrollBarVisibility="Disabled"
                                       VerticalScrollBarVisibility="Auto">
-                            <TextBlock Text="{Binding Base64Preview}"
-                                       FontFamily="{StaticResource MonoFontFamily}"
-                                       TextWrapping="Wrap" />
+                            <Grid>
+                                <TextBlock Text="{lan:I18n Img2Base64.Hint_Output}" Classes="Caption"
+                                           TextWrapping="Wrap" IsVisible="{Binding !HasOutput}" />
+                                <TextBlock Text="{Binding Base64Preview}"
+                                           FontFamily="{StaticResource MonoFontFamily}" TextWrapping="Wrap" />
+                            </Grid>
                         </ScrollViewer>
                     </Border>
                     <StackPanel Grid.Row="5" Classes="ActionBar" Margin="16,0,16,12">

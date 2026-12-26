@@ -1,0 +1,31 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:FancyToolAva.Views.Controls"
+             xmlns:vm="using:FancyToolAva.ViewModels"
+             xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
+             x:Class="FancyToolAva.Views.Controls.TerminalSendOptions"
+             x:DataType="vm:TerminalSessionViewModelBase">
+    <StackPanel Spacing="{StaticResource StackSpacing}">
+        <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}">
+            <CheckBox Content="{lan:I18n Serial.Option_HexSend}" IsChecked="{Binding IsHexSend, Mode=TwoWay}" />
+            <CheckBox Grid.Column="1" Content="{lan:I18n Serial.Option_HexDisplay}" IsChecked="{Binding IsHexDisplay, Mode=TwoWay}" />
+        </Grid>
+        <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n Session.Hint_TimedSend}" />
+        <StackPanel Spacing="{StaticResource StackSpacing}" IsEnabled="{Binding !IsPolling}">
+            <StackPanel>
+                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_PollInterval}" />
+                <NumericUpDown Minimum="1" Maximum="2147483647"
+                               AutomationProperties.Name="{lan:I18n Serial.Label_PollInterval}"
+                               Value="{Binding PollInterval, Mode=TwoWay}" />
+            </StackPanel>
+            <CheckBox Content="{lan:I18n Serial.Option_EnableSendCount}"
+                      IsChecked="{Binding EnableSendCount, Mode=TwoWay}" />
+            <StackPanel IsVisible="{Binding EnableSendCount}">
+                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_SendCount}" />
+                <NumericUpDown Minimum="1" Maximum="999999"
+                               AutomationProperties.Name="{lan:I18n Serial.Label_SendCount}"
+                               Value="{Binding SendCount, Mode=TwoWay}" />
+            </StackPanel>
+        </StackPanel>
+    </StackPanel>
+</UserControl>

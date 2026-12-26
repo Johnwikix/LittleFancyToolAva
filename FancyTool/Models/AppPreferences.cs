@@ -1,4 +1,3 @@
-using Avalonia;
 using Avalonia.Styling;
 using CommunityToolkit.Mvvm.ComponentModel;
 using FancyToolAva.Services;
@@ -17,27 +16,8 @@ namespace FancyToolAva.Models
         public int ThemeIndex
         {
             get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnThemeIndexChanged(value);
-                }
-            }
+            set => SetProperty(ref field, value is >= 0 and <= (int)ThemeMode.Dark ? value : (int)ThemeMode.System);
         } = (int)ThemeMode.System;
-
-        private void OnThemeIndexChanged(int value)
-        {
-            if (Application.Current is { } app)
-            {
-                app.RequestedThemeVariant = value switch
-                {
-                    (int)ThemeMode.Light => ThemeVariant.Light,
-                    (int)ThemeMode.Dark => ThemeVariant.Dark,
-                    _ => ThemeVariant.Default
-                };
-            }
-        }
 
         public ThemeVariant ToAvalonia() => ThemeIndex switch
         {
@@ -95,15 +75,18 @@ namespace FancyToolAva.Models
             set => SetProperty(ref _connectionTimeoutSec, Math.Clamp(value, 1, 30));
         }
 
-        private string _language = "en-US";
+        private string _language = LocalizationRegistry.ResolveInitialCulture(null).Name;
 
         public string Language
         {
             get => _language;
-            set => SetProperty(ref _language, string.IsNullOrWhiteSpace(value) ? "en-US" : value);
+            set => SetProperty(ref _language, LocalizationRegistry.ResolveInitialCulture(value).Name);
         }
 
-        /// <summary>Empty uses the default model directory; changes take effect on restart.</summary>
+        /// <summary>旧版用户第一次加载时按已有内容迁移，新配置默认不保留工具输入。</summary>
+        public bool? RememberToolInputs { get => field; set => SetProperty(ref field, value); }
+
+        /// <summary>留空使用默认目录，迁移且保存成功后立即生效。</summary>
         public string ModelStorageDirectory
         {
             get;

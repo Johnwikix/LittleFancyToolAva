@@ -26,22 +26,20 @@
     <UseAppHost>true</UseAppHost>
   </PropertyGroup>
 
-  <!-- 与 GUI 相同：进程内 FFmpeg shared 库随 CLI 输出分发，独立 CLI 目录也能直接运行。 -->
-  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64' or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('windows')))">
-    <None Include="..\Libraries\FFmpeg\win-x64\*.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
-    <None Include="..\Libraries\FFmpeg\linux-x64\*.so.*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)" LinuxFileMode="755" />
-  </ItemGroup>
-
-  <Target Name="EnsureFFmpegSharedLibraries" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
-    <Error Condition="('$(RuntimeIdentifier)' == 'win-x64' or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('windows')))) and !Exists('$(MSBuildProjectDirectory)\..\Libraries\FFmpeg\win-x64\avcodec-63.dll')" Code="FT1001" Text="缺少 FFmpeg shared 库 Libraries\FFmpeg\win-x64\avcodec-63.dll。请先运行：pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform win" />
-    <Error Condition="'$(RuntimeIdentifier)' == 'linux-x64' and !Exists('$(MSBuildProjectDirectory)\..\Libraries\FFmpeg\linux-x64\libavcodec.so.63')" Code="FT1001" Text="缺少 FFmpeg shared 库 Libraries\FFmpeg\linux-x64\libavcodec.so.63。请先运行：pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform linux" />
-  </Target>
+  <Import Project="..\Libraries\FFmpeg\SharedLibraries.targets" />
 
   <ItemGroup>
     <!-- CLI 的 Core 服务错误消息与 GUI 共用同一份资源。 -->
     <None Include="..\i18n\*.json" Link="i18n\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- 独立 CLI 没有 Avalonia 引入的 Linux Skia 原生库。图片和视频预览都需要它。 -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="3.119.4" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0'">
+    <None Include="$(NuGetPackageRoot)/microsoft.windows.ai.machinelearning/2.4.89/license.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="Licenses/WindowsML.txt" />
+    <None Include="$(NuGetPackageRoot)/microsoft.windows.ai.machinelearning/2.4.89/ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="Licenses/WindowsML-ThirdPartyNotices.txt" />
   </ItemGroup>
 
   <ItemGroup>

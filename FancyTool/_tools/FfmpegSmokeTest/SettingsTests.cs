@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
@@ -42,10 +43,22 @@ internal static partial class Program
             Check(app.Preferences.UseSuperResolutionNpu, "NPU acceleration should default on for legacy settings");
             Check(AppPaths.ModelsDirectory == AppPaths.DefaultModelsDirectory, "Default model root changed");
             Directory.CreateDirectory(AppPaths.ModelsDirectory);
-            string oldModel = Path.Combine(AppPaths.ModelsDirectory, "existing-model.marker");
-            File.WriteAllText(oldModel, "keep");
-            Directory.CreateDirectory(custom);
-            File.WriteAllText(Path.Combine(custom, "existing-model.marker"), "keep");
+            var model = VideoSrModelCatalog.Get(VideoSrModel.Anime4KCnnS).FullPrecision;
+            string relative = Path.Combine("VideoSr", model.FileName);
+            string bundled = Path.Combine(AppContext.BaseDirectory, model.BundledRelativePath!);
+            byte[] expected = Convert.FromHexString(model.Sha256);
+            bool IsModel(string path) => File.Exists(path) && SHA256.HashData(File.ReadAllBytes(path)).SequenceEqual(expected);
+            Check(IsModel(bundled), "Bundled Anime4K fixture is missing or invalid");
+            string oldModel = Path.Combine(AppPaths.ModelsDirectory, relative);
+            string marker = Path.Combine(custom, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(oldModel)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+            File.Copy(bundled, oldModel);
+            File.Copy(bundled, marker);
+            // 同名但内容不匹配的文件属于用户。即使切换到空的新目录也要留在原位。
+            string personalName = ModelManifest.RealEsrgan[0].FileName;
+            string personal = Path.Combine(custom, personalName);
+            File.WriteAllText(personal, "unrelated user file");
             string partial = oldModel + ".partial";
             File.WriteAllText(partial, "unfinished download");
             Directory.CreateDirectory(Path.Combine(AppPaths.ModelsDirectory, "nested", "asr"));
@@ -54,9 +67,10 @@ internal static partial class Program
             Check(app.Preferences.ModelStorageDirectory == custom && vm.ModelsDirectory == custom, "Folder selection did not update settings");
             Check(files.LoadState()!.Preferences!.ModelStorageDirectory == custom, "Folder selection was not persisted immediately");
             Check(AppPaths.ModelsDirectory == custom, "Active model directory did not change immediately");
-            Check(!File.Exists(oldModel) && File.ReadAllText(Path.Combine(custom, "existing-model.marker")) == "keep", "Existing models were not migrated");
-            Check(File.Exists(partial) && !File.Exists(Path.Combine(custom, "existing-model.marker.partial")), "An unfinished model download was migrated");
-            Check(File.ReadAllText(Path.Combine(custom, "nested", "asr", "model.marker")) == "nested", "Nested model files were not migrated");
+            Check(!File.Exists(oldModel) && IsModel(marker), "Existing models were not migrated");
+            Check(File.Exists(partial) && !File.Exists(marker + ".partial"), "An unfinished model download was migrated");
+            Check(File.ReadAllText(Path.Combine(AppPaths.DefaultModelsDirectory, "nested", "asr", "model.marker")) == "nested"
+                && !Directory.Exists(Path.Combine(custom, "nested")), "Unmanaged content was moved");
             vm.OpenModelsDirectoryCommand.Execute(null);
             Check(dialogs.Opened == custom, "Open folder used the wrong directory");
             dialogs.Folder = null;
@@ -74,19 +88,20 @@ internal static partial class Program
                 {
                     Complete(vm.PickModelsDirectoryCommand.ExecuteAsync(null));
                     Check(vm.HasModelStorageError && app.Preferences.ModelStorageDirectory == custom, "Failed save did not roll back preferences");
-                    Check(AppPaths.ModelsDirectory == custom && File.Exists(Path.Combine(custom, "existing-model.marker")), "Failed save removed the active models");
+                    Check(AppPaths.ModelsDirectory == custom && IsModel(marker), "Failed save removed the active models");
                 }
             }
             dialogs.Folder = custom;
             Complete(vm.PickModelsDirectoryCommand.ExecuteAsync(null));
             Check(!vm.HasModelStorageError, "Successful retry did not clear the error");
             string conflict = Path.GetFullPath(Path.Combine(workDir, "conflicting-models"));
-            Directory.CreateDirectory(conflict);
-            File.WriteAllText(Path.Combine(conflict, "existing-model.marker"), "different");
+            string conflictingFile = Path.Combine(conflict, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(conflictingFile)!);
+            File.WriteAllText(conflictingFile, "different");
             dialogs.Folder = conflict;
             Complete(vm.PickModelsDirectoryCommand.ExecuteAsync(null));
             Check(vm.HasModelStorageError && AppPaths.ModelsDirectory == custom
-                && File.ReadAllText(Path.Combine(conflict, "existing-model.marker")) == "different", "Migration overwrote a conflicting model or changed the active root");
+                && IsModel(marker) && File.ReadAllText(conflictingFile) == "different", "Migration overwrote a conflicting model or changed the active root");
             dialogs.Folder = Path.Combine(custom, "nested-root");
             Complete(vm.PickModelsDirectoryCommand.ExecuteAsync(null));
             Check(vm.HasModelStorageError && AppPaths.ModelsDirectory == custom, "Overlapping model folders were accepted");
@@ -99,7 +114,10 @@ internal static partial class Program
                 Check(vm.IsMovingModels && !pending.IsCompleted && !vm.ResetModelsDirectoryCommand.CanExecute(null), "Migration did not wait for active model access");
             }
             PumpUntil(() => !vm.IsMovingModels);
-            Check(AppPaths.ModelsDirectory == synchronized, "Waiting migration did not complete");
+            Check(AppPaths.ModelsDirectory == synchronized && !File.Exists(marker) && IsModel(Path.Combine(synchronized, relative)),
+                "Waiting migration did not complete");
+            Check(File.ReadAllText(personal) == "unrelated user file" && !File.Exists(Path.Combine(synchronized, personalName)),
+                "A same-name user file was migrated");
             dialogs.Folder = custom;
             Complete(vm.PickModelsDirectoryCommand.ExecuteAsync(null));
             host.LoadState(); // Simulate the next launch before constructing model consumers.
@@ -107,9 +125,7 @@ internal static partial class Program
             using var http = new HttpClient();
             var downloader = new ModelDownloadService(http, NullLogger<ModelDownloadService>.Instance);
             var video = new VideoSuperResolutionService(downloader, NullLogger<VideoSuperResolutionService>.Instance);
-            string marker = Path.Combine(custom, "VideoSr", VideoSrModelCatalog.Get(VideoSrModel.Anime4KCnnS).FullPrecision.FileName);
-            Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
-            File.WriteAllText(marker, "availability marker only");
+            Check(IsModel(marker), "Valid model did not return to the custom root");
             Check(video.IsModelAvailable(VideoSrModel.Anime4KCnnS), "Video models ignored the custom root");
             var interpolation = new VideoInterpolationService(downloader, NullLogger<VideoInterpolationService>.Instance);
             using var interpolationLifetime = TestServiceLifetime(interpolation);
@@ -121,8 +137,11 @@ internal static partial class Program
             vm = new SettingsViewModel(app, dialogs, files, new LicenseViewModel(new UnlockedLicenseStub()));
             Complete(vm.ResetModelsDirectoryCommand.ExecuteAsync(null));
             Check(files.LoadState()!.Preferences!.ModelStorageDirectory == string.Empty, "Restore default was not persisted");
-            Check(!File.Exists(marker) && video.IsModelAvailable(VideoSrModel.Anime4KCnnS), "Reset did not migrate video models or update the existing service");
-            Check(!File.Exists(interpolationMarker) && interpolation.IsModelAvailable(VideoInterpolationModel.Rife425Lite), "Reset did not migrate interpolation models or update the existing service");
+            Check(!File.Exists(marker) && IsModel(oldModel) && video.IsModelAvailable(VideoSrModel.Anime4KCnnS), "Reset did not migrate video models or update the existing service");
+            Check(File.ReadAllText(interpolationMarker) == "availability marker only"
+                && !interpolation.IsModelAvailable(VideoInterpolationModel.Rife425Lite), "Reset moved a non-model or did not update the interpolation root");
+            Check(File.ReadAllText(personal) == "unrelated user file" && !File.Exists(Path.Combine(AppPaths.DefaultModelsDirectory, personalName)),
+                "Reset moved a same-name personal model");
             host.LoadState();
             Check(AppPaths.ModelsDirectory == AppPaths.DefaultModelsDirectory, "Default root did not return after restart");
             Check(!Directory.EnumerateFiles(custom, ".fancytool-write-*").Any(), "Write probes were left behind");
@@ -148,7 +167,7 @@ internal static partial class Program
                 window.UpdateLayout();
                 using var image = new RenderTargetBitmap(new PixelSize((int)view.Bounds.Width, (int)view.Bounds.Height), new Vector(96, 96));
                 image.Render(view);
-                image.Save(Path.Combine(workDir, theme == ThemeVariant.Light ? "settings-light.png" : "settings-dark-narrow.png"));
+                image.Save(Path.Combine(workDir, theme == ThemeVariant.Light ? "settings-light.png" : "settings-dark-narrow.png"), PngBitmapEncoderOptions.Default);
             }
             vm.SelectedLanguage = vm.AvailableLanguages.Single(l => l.Culture == "en-US");
             Check(vm.GroupModels == "Model Management", "Model settings did not localize");
@@ -167,7 +186,7 @@ internal static partial class Program
                 Dispatcher.UIThread.MainLoop(done.Token);
             }
             else window.Close();
-            Console.WriteLine("Settings OK: verified migration, immediate shared roots, nested files, conflicts, access synchronization, save rollback, reset, restart, cancellation, bilingual bindings and light/dark layouts");
+            Console.WriteLine("Settings OK: verified migration, immediate shared roots, unrelated file protection, conflicts, access synchronization, save rollback, reset, restart, cancellation, bilingual bindings and light/dark layouts");
             return 0;
         }
         catch (Exception ex) { Console.WriteLine("Settings FAIL: " + ex); return 1; }
@@ -205,4 +224,3 @@ internal static partial class Program
         public void Dispose() { }
     }
 }
-

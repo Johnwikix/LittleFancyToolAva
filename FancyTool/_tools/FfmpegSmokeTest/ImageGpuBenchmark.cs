@@ -27,8 +27,6 @@ internal static partial class Program
             using var http = new HttpClient(new ImageGpuOfflineDownloads());
             using var service = new SuperResolutionService(NullLogger<SuperResolutionService>.Instance,
                 preferences, new ModelDownloadService(http, NullLogger<ModelDownloadService>.Instance));
-            service.WarmupTask.GetAwaiter().GetResult();
-            if (service.LastDownloadError != null) throw new InvalidOperationException(service.LastDownloadError);
             using var source = CreateImageGpuFixture(width, height, alpha);
             var records = new List<object>();
             var selected = args.Contains("--image-model")
@@ -36,6 +34,8 @@ internal static partial class Program
                 : Enum.GetValues<SuperResolutionModel>();
             foreach (var model in selected)
             {
+                // 与实际转换一致。只校验选中的离线模型，不让其余模型影响单模型回归。
+                service.PrepareModelAsync(model, CancellationToken.None).GetAwaiter().GetResult();
                 var times = new List<double>();
                 var allocations = new List<long>();
                 var hashes = new HashSet<string>();

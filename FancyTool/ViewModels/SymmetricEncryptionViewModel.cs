@@ -1,173 +1,86 @@
-using Avalonia.Threading;
-using Lang.Avalonia;
 using FancyToolAva.Algorithms;
 using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
 using Microsoft.Extensions.DependencyInjection;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public partial class SymmetricEncryptionViewModel : SymmetricCipherViewModelBase, IViewState
 {
-    public partial class SymmetricEncryptionViewModel : SymmetricCipherViewModelBase, IViewState
+    private sealed record AlgorithmOption(string Name, IEncryptionSymmetric Encryption, string[] Paddings, int[] KeyLengths);
+
+    private readonly AlgorithmOption[] _options;
+    private AlgorithmOption Current => _options[AlgorithmIndex];
+    protected override IEncryptionSymmetric Encryption => Current.Encryption;
+    public override int[] KeyLengthOptions => Current.KeyLengths;
+    public override string[] Paddings => Current.Paddings;
+
+    public SymmetricEncryptionViewModel(
+        [FromKeyedServices("AES")] IEncryptionSymmetric aes,
+        [FromKeyedServices("DES")] IEncryptionSymmetric des,
+        [FromKeyedServices("SM4")] IEncryptionSymmetric sm4,
+        INotificationService notificationService,
+        IViewStateService viewStateService)
+        : base(notificationService)
     {
-        private sealed class AlgorithmOption
+        _options =
+        [
+            new("AES", aes, ["PKCS7", "Zeros", "None"], [128, 192, 256]),
+            new("DES", des, ["PKCS7", "Zeros", "None"], [64]),
+            new("SM4", sm4, ["PKCS7", "ISO10126", "ZEROBYTE"], [128])
+        ];
+        InitializeAlgorithms(_options.Select(o => o.Name).ToArray(), viewStateService, this);
+    }
+
+    protected override SymmetricCipherViewState CaptureCurrent() => new()
+    {
+        InputText = InputText,
+        OutputText = OutputText,
+        Key = Key,
+        Iv = Iv,
+        SelectedPadding = SelectedPadding,
+        EncryptModeIndex = EncryptModeIndex,
+        OutputTypeIndex = OutputTypeIndex,
+        KeyIvTypeIndex = KeyIvTypeIndex,
+        SelectedKeyLength = SelectedKeyLength
+    };
+
+    protected override void RestoreCurrent(SymmetricCipherViewState? state)
+    {
+        OnPropertyChanged(nameof(Paddings));
+        OnPropertyChanged(nameof(KeyLengthOptions));
+        OnPropertyChanged(nameof(IsKeyLengthSelectable));
+        SelectedKeyLength = state?.SelectedKeyLength is int bits && KeyLengthOptions.Contains(bits)
+            ? bits : KeyLengthOptions[0];
+        SelectedPadding = state?.SelectedPadding is { } padding && Paddings.Contains(padding) ? padding : Paddings[0];
+        OnPropertyChanged(nameof(SelectedKeyLength));
+        OnPropertyChanged(nameof(SelectedPadding));
+
+        if (state != null)
         {
-            public required string Name { get; init; }
-            public required IEncryptionSymmetric Encryption { get; init; }
-            public required string[] Paddings { get; init; }
-            public int[] KeyLengths { get; init; } = [];
+            EncryptModeIndex = state.EncryptModeIndex is 0 or 1 ? state.EncryptModeIndex : 0;
+            OutputTypeIndex = state.OutputTypeIndex is 0 or 1 ? state.OutputTypeIndex : 0;
+            KeyIvTypeIndex = state.KeyIvTypeIndex is >= 0 and <= 2 ? state.KeyIvTypeIndex : 0;
+            InputText = state.InputText;
         }
+        OutputText = state?.OutputText ?? string.Empty;
+        Key = state?.Key ?? string.Empty;
+        Iv = state?.Iv ?? string.Empty;
+        // 只初始化空白配置。改生成长度、切换算法和恢复手填值都不能覆盖已有密钥。
+        if (state == null || Key.Length == 0 && Iv.Length == 0 && InputText.Length == 0 && OutputText.Length == 0)
+            GenerateNewKey();
+    }
 
-        private readonly AlgorithmOption[] _options;
-        private readonly Dictionary<string, SymmetricCipherViewState> _algoStates = [];
-        private AlgorithmOption _current;
-        private bool _isRestoring;
+    string IViewState.ViewName => "symmetricView";
 
-        public override int[] KeyLengthOptions => _current.KeyLengths;
+    object IViewState.CaptureState() => new SymmetricEncryptionViewState
+    {
+        AlgorithmIndex = AlgorithmIndex,
+        AlgoStates = CaptureAlgorithms()
+    };
 
-        public override bool IsKeyLengthSelectable => _current.KeyLengths.Length > 1;
-
-        public override int? SelectedKeyLength
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(KeyLengthIndex));
-                    GenerateSymmetricKey();
-                }
-            }
-        }
-
-        string IViewState.ViewName => "symmetricView";
-
-        public SymmetricEncryptionViewModel(
-            [FromKeyedServices("AES")] IEncryptionSymmetric aes,
-            [FromKeyedServices("DES")] IEncryptionSymmetric des,
-            [FromKeyedServices("SM4")] IEncryptionSymmetric sm4,
-            INotificationService notificationService,
-            IViewStateService viewStateService)
-            : base(aes, notificationService)
-        {
-            _options =
-            [
-                new AlgorithmOption { Name = "AES", Encryption = aes, Paddings = ["PKCS7", "Zeros", "None"], KeyLengths = [128, 192, 256] },
-                new AlgorithmOption { Name = "DES", Encryption = des, Paddings = ["PKCS7", "Zeros", "None"], KeyLengths = [64] },
-                new AlgorithmOption { Name = "SM4", Encryption = sm4, Paddings = ["PKCS7", "ISO10126", "ZEROBYTE"], KeyLengths = [128] }
-            ];
-            Algorithms = _options.Select(o => o.Name).ToArray();
-            _current = _options[0];
-            Paddings = _current.Paddings;
-            RestoreIndexes(null, null);
-            GenerateSymmetricKey();
-            viewStateService.Register(this);
-        }
-
-        protected override (string TitleKey, string SubtitleKey) GetTitleKeys() =>
-            ("Encrypt.Symmetric_Title", "Encrypt.Symmetric_Subtitle");
-
-        protected override void OnAlgorithmChanged(int index)
-        {
-            if (index < 0 || index >= _options.Length) return;
-            if (!_isRestoring)
-            {
-                SaveCurrentState();
-            }
-            _current = _options[index];
-            _encryption = _current.Encryption;
-            Paddings = _current.Paddings;
-            OnPropertyChanged(nameof(KeyLengthOptions));
-            OnPropertyChanged(nameof(IsKeyLengthSelectable));
-            PostRestore(_current, 3);
-        }
-
-        private void PostRestore(AlgorithmOption option, int attempts)
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (_current != option) return;
-                RestoreCurrentState();
-                if (attempts > 1)
-                {
-                    PostRestore(option, attempts - 1);
-                }
-            }, DispatcherPriority.Background);
-        }
-
-        private void SaveCurrentState()
-        {
-            _algoStates[_current.Name] = new SymmetricCipherViewState
-            {
-                InputText = InputText,
-                OutputText = OutputText,
-                Key = Key,
-                Iv = Iv,
-                SelectedPadding = SelectedPadding,
-                EncryptModeIndex = EncryptModeIndex,
-                OutputTypeIndex = OutputTypeIndex,
-                KeyIvTypeIndex = KeyIvTypeIndex,
-                SelectedKeyLength = SelectedKeyLength
-            };
-        }
-
-        private void RestoreCurrentState()
-        {
-            if (_algoStates.TryGetValue(_current.Name, out var s))
-            {
-                RestoreIndexes(s.SelectedKeyLength, s.SelectedPadding);
-                EncryptModeIndex = s.EncryptModeIndex;
-                OutputTypeIndex = s.OutputTypeIndex;
-                KeyIvTypeIndex = s.KeyIvTypeIndex;
-                Key = s.Key;
-                Iv = s.Iv;
-                InputText = s.InputText;
-                OutputText = s.OutputText;
-            }
-            else
-            {
-                RestoreIndexes(null, null);
-                GenerateSymmetricKey();
-            }
-        }
-
-        private void RestoreIndexes(int? keyLength, string? padding)
-        {
-            SelectedKeyLength = keyLength is not null && _current.KeyLengths.Contains(keyLength.Value) ? keyLength : _current.KeyLengths.Length > 0 ? _current.KeyLengths[0] : null;
-            SelectedPadding = padding is not null && _current.Paddings.Contains(padding) ? padding : _current.Paddings.Length > 0 ? _current.Paddings[0] : null;
-            OnPropertyChanged(nameof(SelectedKeyLength));
-            OnPropertyChanged(nameof(SelectedPadding));
-        }
-
-        object IViewState.CaptureState()
-        {
-            SaveCurrentState();
-            return new SymmetricEncryptionViewState
-            {
-                AlgorithmIndex = AlgorithmIndex,
-                AlgoStates = new Dictionary<string, SymmetricCipherViewState>(_algoStates)
-            };
-        }
-
-        void IViewState.RestoreState(object state)
-        {
-            if (state is SymmetricEncryptionViewState s)
-            {
-                _algoStates.Clear();
-                foreach (var kv in s.AlgoStates)
-                {
-                    _algoStates[kv.Key] = kv.Value;
-                }
-                _isRestoring = true;
-                try
-                {
-                    AlgorithmIndex = Math.Clamp(s.AlgorithmIndex, 0, _options.Length - 1);
-                }
-                finally
-                {
-                    _isRestoring = false;
-                }
-                RestoreCurrentState();
-            }
-        }
+    void IViewState.RestoreState(object state)
+    {
+        if (state is SymmetricEncryptionViewState s) RestoreAlgorithms(s.AlgorithmIndex, s.AlgoStates);
     }
 }

@@ -34,24 +34,29 @@ namespace FancyToolAva.Services
 
         public TSession CreateSession()
         {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+            }
             var session = _factory();
             lock (_gate)
             {
-                if (_disposed)
+                if (!_disposed)
                 {
-                    session.Dispose();
-                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    _sessions.Add(session);
+                    return session;
                 }
-                _sessions.Add(session);
             }
-            return session;
+            // 工厂运行期间 Hub 已退出。锁外释放，避免回调再次访问 Hub。
+            DisposeSession(session);
+            throw new ObjectDisposedException(nameof(SessionHub<TSession>));
         }
 
         public void ReleaseSession(TSession session)
         {
             lock (_gate)
             {
-                _sessions.Remove(session);
+                if (!_sessions.Remove(session)) return;
             }
             DisposeSession(session);
         }

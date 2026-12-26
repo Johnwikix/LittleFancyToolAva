@@ -1,6 +1,5 @@
 using System.IO.Ports;
 using System.Text;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -28,6 +27,8 @@ namespace FancyToolAva.ViewModels
         private readonly ISerialPortService _session;
         private readonly IFileDialogService _fileDialogService;
         private readonly AppObserveModel _app;
+        private readonly Lock _decodeGate = new();
+        private TerminalTextDecoder? _receiveDecoder;
         private Encoding? _cachedEncoding;
         private int _cachedEncodingIndex = -1;
 
@@ -82,25 +83,37 @@ namespace FancyToolAva.ViewModels
         public int BaudRateIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if ((uint)value < BaudRates.Length) SetProperty(ref field, value);
+            }
         }
 
         public int ParityIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if ((uint)value < Parities.Length) SetProperty(ref field, value);
+            }
         }
 
         public int DataBitsIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if ((uint)value < DataBitsList.Length) SetProperty(ref field, value);
+            }
         } = 3;
 
         public int StopBitsIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if ((uint)value < StopBitsList.Length) SetProperty(ref field, value);
+            }
         }
 
         public int EncodingIndex
@@ -108,8 +121,9 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value))
+                if ((uint)value < Encodings.Length && SetProperty(ref field, value))
                 {
+                    ResetReceiveDecoder();
                     if (value == 0) IsHexDisplay = false;
                 }
             }
@@ -178,8 +192,8 @@ namespace FancyToolAva.ViewModels
         public void ApplyState(SerialSessionViewState state)
         {
             RestoreId(state.Id);
-            Alias = state.Alias;
-            SelectedPort = state.PortName;
+            Alias = state.Alias ?? string.Empty;
+            SelectedPort = state.PortName ?? string.Empty;
             BaudRateIndex = Math.Clamp(state.BaudRateIndex, 0, BaudRates.Length - 1);
             ParityIndex = Math.Clamp(state.ParityIndex, 0, Parities.Length - 1);
             DataBitsIndex = Math.Clamp(state.DataBitsIndex, 0, DataBitsList.Length - 1);
@@ -193,7 +207,7 @@ namespace FancyToolAva.ViewModels
             PollInterval = state.PollInterval <= 0 ? 1000 : state.PollInterval;
             EnableSendCount = state.EnableSendCount;
             SendCount = state.SendCount <= 0 ? 1 : state.SendCount;
-            SendText = state.SendText;
+            SendText = state.SendText ?? string.Empty;
         }
 
         private void ApplyHandshake()
@@ -206,24 +220,44 @@ namespace FancyToolAva.ViewModels
 
         private void OnDataSent(byte[] bytes) => OnSent(bytes);
 
-        protected override string DecodeBytes(byte[] bytes)
+        protected override string DecodeBytes(byte[] bytes) => Decode(bytes, receiving: false);
+
+        protected override string DecodeReceivedBytes(byte[] bytes) => Decode(bytes, receiving: true);
+
+        // 收发可以并发。定时发送的回显必须独立解码，不能消耗接收端留存的半个字符。
+        private string Decode(byte[] bytes, bool receiving)
         {
-            try
+            lock (_decodeGate)
             {
-                return GetEncodingCached().GetString(bytes);
-            }
-            catch
-            {
-                return ToolMethod.ByteArrayToHexString(bytes);
+                try
+                {
+                    var encoding = GetEncodingCached();
+                    if (!receiving) return encoding.GetString(bytes);
+                    _receiveDecoder ??= new TerminalTextDecoder(encoding);
+                    return _receiveDecoder.Decode(bytes);
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+                {
+                    _receiveDecoder = null;
+                    return ToolMethod.ByteArrayToHexString(bytes);
+                }
             }
         }
+
+        private void ResetReceiveDecoder()
+        {
+            lock (_decodeGate) _receiveDecoder = null;
+        }
+
+        protected override void OnHexDisplayChanged(bool hex) => ResetReceiveDecoder();
 
         private Encoding GetEncodingCached()
         {
             int idx = Math.Clamp(EncodingIndex, 0, Encodings.Length - 1);
             if (idx == _cachedEncodingIndex && _cachedEncoding is not null) return _cachedEncoding;
-            _cachedEncodingIndex = idx;
+            _receiveDecoder = null;
             _cachedEncoding = ToolMethod.GetEncoding(ParseEncodingMode(Encodings[idx]));
+            _cachedEncodingIndex = idx;
             return _cachedEncoding;
         }
 
@@ -245,23 +279,23 @@ namespace FancyToolAva.ViewModels
 
         private void OnConnectionStateChanged(object? sender, ConnectionEventArgs e)
         {
-            Dispatcher.UIThread.Post(() =>
+            DispatchConnectionEvent(() =>
             {
                 switch (e.Type)
                 {
                     case ConnectionEventType.Connected:
-                        IsConnected = true;
+                        if (!_session.IsOpen) return;
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Disconnected:
+                        if (_session.IsOpen) return;
                         IsConnected = false;
-                        IsPolling = false;
                         CancelPolling();
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Lost:
+                        if (_session.IsOpen) return;
                         IsConnected = false;
-                        IsPolling = false;
                         CancelPolling();
                         ConnectionStatus = ConnectionStatus.Error;
                         Log.Append(LogKind.Error, e.Message);
@@ -284,7 +318,7 @@ namespace FancyToolAva.ViewModels
             if (value)
             {
                 ConnectionStatus = ConnectionStatus.Connected;
-                StatusDetail = $"{SelectedPort} @ {BaudRates[BaudRateIndex]}";
+                StatusDetail = $"{SelectedPort} @ {BaudRates[Math.Clamp(BaudRateIndex, 0, BaudRates.Length - 1)]}";
                 StartElapsed();
                 ApplyHandshake();
             }
@@ -300,9 +334,16 @@ namespace FancyToolAva.ViewModels
             }
         }
 
-        [RelayCommand]
+        protected override void NotifyConnectionCommands()
+        {
+            ConnectCommand.NotifyCanExecuteChanged();
+            DisconnectCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(CanStart), AllowConcurrentExecutions = true)]
         private async Task Connect()
         {
+            if (!CanStart) return;
             if (string.IsNullOrEmpty(SelectedPort))
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Serial.Msg_PortNotSelected"));
@@ -318,14 +359,13 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
-            int timeoutSec = Math.Max(1, _app.Preferences.ConnectionTimeoutSec);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-
-            try
+            string port = SelectedPort;
+            ResetReceiveDecoder();
+            await StartConnectionAsync(_app.Preferences.ConnectionTimeoutSec, async ct =>
             {
-                int baudRate = int.Parse(BaudRates[BaudRateIndex]);
+                int baudRate = int.Parse(BaudRates[Math.Clamp(BaudRateIndex, 0, BaudRates.Length - 1)]);
                 Parity parity = (Parity)ParityIndex;
-                int dataBits = int.Parse(DataBitsList[DataBitsIndex]);
+                int dataBits = int.Parse(DataBitsList[Math.Clamp(DataBitsIndex, 0, DataBitsList.Length - 1)]);
                 StopBits stopBits = StopBitsIndex switch
                 {
                     0 => StopBits.One,
@@ -334,84 +374,63 @@ namespace FancyToolAva.ViewModels
                     _ => StopBits.One
                 };
 
-                ConnectionStatus = ConnectionStatus.Connecting;
-                await _session.OpenAsync(SelectedPort, baudRate, parity, dataBits, stopBits, cts.Token);
-                IsConnected = _session.IsOpen;
-                if (IsConnected)
-                {
-                    Log.Append(LogKind.System, LocalizationRegistry.Get("Serial.Status_RealtimeConnected", SelectedPort, baudRate));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                ConnectionStatus = ConnectionStatus.Idle;
-                IsConnected = false;
-                var timeoutMsg = LocalizationRegistry.Get("Serial.Status_Timeout", timeoutSec);
-                Log.Append(LogKind.Warn, timeoutMsg);
-                RaiseFault(timeoutMsg);
-            }
-            catch (Exception ex)
-            {
-                ConnectionStatus = ConnectionStatus.Error;
-                IsConnected = false;
-                var errMsg = LocalizationRegistry.Get("Serial.Status_ConnectFail", ex.Message);
-                Log.Append(LogKind.Error, errMsg);
-                RaiseFault(errMsg);
-            }
+                await _session.OpenAsync(port, baudRate, parity, dataBits, stopBits, ct);
+                return _session.IsOpen;
+            }, connected => IsConnected = connected, "Serial.Status_Timeout", "Serial.Status_ConnectFail");
         }
 
-        [RelayCommand]
+        [RelayCommand(CanExecute = nameof(IsStartingOrActive))]
         private void Disconnect()
         {
-            CancelPolling();
-            _session.Close();
-            IsConnected = _session.IsOpen;
-            IsPolling = false;
+            CancelConnection();
+            RequestTransportStop();
+            IsConnected = false;
         }
 
-        public override async Task SendManualAsync()
+        protected override async Task SendManualCoreAsync()
         {
             if (string.IsNullOrEmpty(SendText)) return;
+            if (!IsConnected)
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get(NotActiveMessageKey));
+                return;
+            }
             string encoding = Encodings[Math.Clamp(EncodingIndex, 0, Encodings.Length - 1)];
+            int generation = ConnectionGeneration;
             try
             {
-                await _session.SendAsync(SendText, IsHexSend, encoding).ConfigureAwait(false);
+                await _session.SendAsync(SendText, IsHexSend, encoding, ShutdownToken);
             }
             catch (Exception ex)
             {
-                var errMsg = LocalizationRegistry.Get("Serial.Status_SendFail", ex.Message);
-                Log.Enqueue(LogKind.Error, errMsg);
-                RaiseFault(errMsg);
+                ReportSendFailure(generation, "Serial.Status_SendFail", ex);
             }
         }
 
-        protected override Func<Task> CreatePollingSender()
+        protected override Func<CancellationToken, ValueTask<bool>> CreatePollingSender()
         {
             string encoding = Encodings[Math.Clamp(EncodingIndex, 0, Encodings.Length - 1)];
-            return () => _session.SendAsync(SendText, IsHexSend, encoding);
+            string text = SendText;
+            bool hex = IsHexSend;
+            return async ct =>
+            {
+                await _session.SendAsync(text, hex, encoding, ct).ConfigureAwait(false);
+                return true;
+            };
         }
 
         [RelayCommand]
         private async Task SaveData()
         {
-            await LogFileHelper.SaveAsync(Log, _fileDialogService, _notificationService, "Serial");
+            await SaveSessionLogAsync(_fileDialogService, "Serial");
         }
 
-        [RelayCommand]
-        private void ToggleRts()
-        {
-            ApplyHandshake();
-        }
-
-        [RelayCommand]
-        private void ToggleDtr()
-        {
-            ApplyHandshake();
-        }
+        protected override Task StopTransportAsync() => _session.StopAsync();
 
         public override void Shutdown()
         {
             base.Shutdown();
+            IsConnected = false;
             _session.BytesReceived -= OnBytesReceived;
             _session.DataSent -= OnDataSent;
             _session.StatusChanged -= OnStatusChanged;

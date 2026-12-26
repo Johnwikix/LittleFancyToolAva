@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using FancyToolAva.Models;
 using FFmpeg.AutoGen;
 
@@ -7,14 +6,6 @@ namespace FancyToolAva.Services;
 
 public sealed unsafe partial class VideoTranscodeService
 {
-    private sealed record PreviewReadState(CancellationToken Token, long Deadline);
-
-    private static readonly AVIOInterruptCB_callback PreviewInterrupt = static opaque =>
-    {
-        var state = (PreviewReadState)GCHandle.FromIntPtr((nint)opaque).Target!;
-        return state.Token.IsCancellationRequested || Stopwatch.GetTimestamp() >= state.Deadline ? 1 : 0;
-    };
-
     /// <inheritdoc />
     public Task<VideoPreviewFrame?> GetPreviewAsync(string inputPath, double positionSeconds, CancellationToken ct = default)
     {
@@ -26,25 +17,17 @@ public sealed unsafe partial class VideoTranscodeService
     private static VideoPreviewFrame? ReadPreview(string inputPath, double position, CancellationToken ct)
     {
         if (!FFmpegNative.TryLoad(out var error)) throw new InvalidOperationException("FFmpeg unavailable", error);
-        AVFormatContext* input = ffmpeg.avformat_alloc_context();
+        using var file = new FfmpegInput(inputPath, ct, timeoutSeconds: 10);
+        AVFormatContext* input = file.Context;
         AVCodecContext* decoder = null;
         AVPacket* packet = ffmpeg.av_packet_alloc();
         AVFrame* frame = ffmpeg.av_frame_alloc();
         AVFrame* lastFrame = ffmpeg.av_frame_alloc();
-        AVDictionary* options = null;
-        var handle = GCHandle.Alloc(new PreviewReadState(ct, Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency));
         using var converter = new PreviewConverter();
         try
         {
-            if (input == null || packet == null || frame == null || lastFrame == null) throw new OutOfMemoryException();
-            input->interrupt_callback = new AVIOInterruptCB { callback = PreviewInterrupt, opaque = (void*)GCHandle.ToIntPtr(handle) };
-            ffmpeg.av_dict_set(&options, "protocol_whitelist", "file", 0);
-            int ret = ffmpeg.avformat_open_input(&input, inputPath, null, &options);
-            ct.ThrowIfCancellationRequested();
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "Cannot open preview source");
-            ret = ffmpeg.avformat_find_stream_info(input, null);
-            ct.ThrowIfCancellationRequested();
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "Cannot read preview source");
+            if (packet == null || frame == null || lastFrame == null) throw new OutOfMemoryException();
+            int ret;
             int index = ffmpeg.av_find_best_stream(input, AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
             if (index < 0) return null;
             AVStream* stream = input->streams[index];
@@ -54,14 +37,7 @@ public sealed unsafe partial class VideoTranscodeService
             double fps = ffmpeg.av_q2d(stream->avg_frame_rate);
             double step = 1 / (fps > 0 ? fps : 30);
             double lastPosition = 0;
-            double fallbackPosition = origin;
-            if (position > 0)
-            {
-                double seekPosition = Math.Max(0, position - 1);
-                long target = (long)Math.Round((origin + seekPosition) / ffmpeg.av_q2d(stream->time_base));
-                ret = ffmpeg.av_seek_frame(input, index, target, ffmpeg.AVSEEK_FLAG_BACKWARD);
-                if (ret >= 0) fallbackPosition = origin + seekPosition;
-            }
+            double fallbackPosition = SeekForDecode(input, stream, packet, position, ct);
 
             bool flushing = false;
             while (true)
@@ -77,7 +53,7 @@ public sealed unsafe partial class VideoTranscodeService
                     if (lastPosition + 0.000001 >= position)
                         return converter.Convert(frame, lastPosition);
                     ffmpeg.av_frame_unref(lastFrame);
-                    ffmpeg.av_frame_ref(lastFrame, frame);
+                    FfmpegFile.Check(ffmpeg.av_frame_ref(lastFrame, frame), "av_frame_ref");
                     ffmpeg.av_frame_unref(frame);
                     continue;
                 }
@@ -93,8 +69,8 @@ public sealed unsafe partial class VideoTranscodeService
                 } while (true);
                 if (ret < 0)
                 {
-                    CheckReadError(ret, inputPath);
-                    ffmpeg.avcodec_send_packet(decoder, null);
+                    FfmpegFile.CheckRead(ret, input, ct);
+                    FfmpegFile.Check(ffmpeg.avcodec_send_packet(decoder, null), "avcodec_send_packet/flush");
                     flushing = true;
                 }
                 else
@@ -108,13 +84,10 @@ public sealed unsafe partial class VideoTranscodeService
         }
         finally
         {
-            ffmpeg.av_dict_free(&options);
             ffmpeg.av_frame_free(&lastFrame);
             ffmpeg.av_frame_free(&frame);
             ffmpeg.av_packet_free(&packet);
             if (decoder != null) ffmpeg.avcodec_free_context(&decoder);
-            if (input != null) ffmpeg.avformat_close_input(&input);
-            handle.Free();
         }
     }
 

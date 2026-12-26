@@ -97,14 +97,52 @@ internal static partial class Program
         {
             string offset = Path.Combine(workDir, "editing-offset.ts");
             WriteOffsetSource(compressed, offset);
-            var preview = service.GetPreviewAsync(offset, 0.5).GetAwaiter().GetResult()!;
-            if (Math.Abs(preview.PositionSeconds - 0.5) > 0.11) throw new InvalidOperationException($"Wrong preview position: {preview.PositionSeconds:F3}s");
+            foreach (double position in new[] { 0.5, 1.5 })
+            {
+                var preview = service.GetPreviewAsync(offset, position).GetAwaiter().GetResult();
+                if (preview == null || Math.Abs(preview.PositionSeconds - position) > 0.11)
+                    throw new InvalidOperationException($"Wrong preview position: {preview?.PositionSeconds:F3}s expected {position:F1}s");
+            }
             string output = Path.Combine(workDir, "editing-offset-trim.mp4");
             service.TranscodeAsync(offset, output, new VideoTranscodeOptions
             {
                 TrimStartSeconds = 0.4, TrimEndSeconds = 1.4, Preset = PresetLevel.Ultrafast
             }).GetAwaiter().GetResult();
             AssertDuration(service, output, 1000, 120);
+            string concat = Path.Combine(workDir, "editing-offset-concat.mp4");
+            service.ConcatTranscodeAsync([new VideoConcatSegment(offset, 2, 1.2, 1.8)], concat,
+                new VideoTranscodeOptions { Preset = PresetLevel.Ultrafast }).GetAwaiter().GetResult();
+            AssertDuration(service, concat, 1200, 140);
+            string remux = Path.Combine(workDir, "editing-offset-remux.mp4");
+            var copy = CopyOptions(VideoContainer.Mp4, VideoCodec.Copy, AudioCodec.Copy);
+            copy.TrimStartSeconds = 1.2;
+            service.TranscodeAsync(offset, remux, copy).GetAwaiter().GetResult();
+            AssertDuration(service, remux, 2000, 140);
+        });
+
+        RunExtra("long-GOP transport copy starts at the preceding keyframe", () =>
+        {
+            string raw = Path.Combine(workDir, "editing-long.avi");
+            string encoded = Path.Combine(workDir, "editing-long.mp4");
+            string transport = Path.Combine(workDir, "editing-long.ts");
+            WriteTestAvi(raw, 80, 64, 10, 28);
+            service.TranscodeAsync(raw, encoded, new VideoTranscodeOptions
+            {
+                VideoCodec = VideoCodec.H264, Preset = PresetLevel.Medium, Crf = 30,
+            }).GetAwaiter().GetResult();
+            WriteOffsetSource(encoded, transport);
+            foreach (string input in new[] { encoded, transport })
+            {
+                string output = Path.Combine(workDir, $"editing-tail-{Path.GetExtension(input)[1..]}.mp4");
+                var copy = CopyOptions(VideoContainer.Mp4, VideoCodec.Copy, AudioCodec.Copy);
+                copy.TrimStartSeconds = 26.5;
+                service.TranscodeAsync(input, output, copy).GetAwaiter().GetResult();
+                var timing = ReadTrackTimings(output);
+                if (timing.VideoDuration is < 1.4 or > 3.1
+                    || Math.Abs(timing.VideoDuration - timing.AudioDuration) > 0.08
+                    || Math.Abs(timing.VideoStart - timing.AudioStart) > 0.08)
+                    throw new InvalidOperationException($"Wrong tail for {Path.GetFileName(input)}: {timing}");
+            }
         });
 
         RunExtra("invalid ranges and cancellation", () =>

@@ -162,7 +162,7 @@ internal static partial class Program
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("Msg_CopyCodecUnsupported")
                 || ex.Message.Contains("流复制失败") || ex.Message.Contains("Stream copy failed")
-                || ex.Message.Contains("写入文件头失败") || ex.Message.Contains("muxing is currently not supported"))
+                || ex is FfmpegOperationException { Operation: "avformat_write_header" })
             {
                 Console.WriteLine($"    rejected: {ex.Message.Split('\n')[0]}");
             }

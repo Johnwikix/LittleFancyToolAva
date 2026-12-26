@@ -1,145 +1,74 @@
-using FancyToolAva.Algorithms;
+using System.Security.Cryptography;
+using FancyToolAva.Services;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Engines;
 using Org.BouncyCastle.Crypto.Modes;
 using Org.BouncyCastle.Crypto.Paddings;
 using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Utilities.Encoders;
-using System.Text;
 
-namespace FancyToolAva.Algorithms.Encryption
+namespace FancyToolAva.Algorithms.Encryption;
+
+public sealed class SM4Encryption : IEncryptionSymmetric
 {
-    public class SM4Encryption : IEncryptionSymmetric
+    public int KeyBitLength => 128;
+    public int IvBitLength => 128;
+
+    public string Encrypt(string input, string? key, string? paddingModeStr, int keyLength,
+        string? iv, string? mode, string? outputType = "base64", string? keyIvType = "text") =>
+        Transform(input, key, iv, mode, paddingModeStr, outputType, keyIvType, encrypt: true);
+
+    public string Decrypt(string input, string? key, string? paddingModeStr, int keyLength,
+        string? iv, string? mode, string? outputType = "base64", string? keyIvType = "text") =>
+        Transform(input, key, iv, mode, paddingModeStr, outputType, keyIvType, encrypt: false);
+
+    private static string Transform(string text, string? key, string? iv, string? mode, string? padding,
+        string? outputType, string? keyIvType, bool encrypt)
     {
-        public int KeyBitLength => 128;
-        public int IvBitLength => 128;
-
-        public string Decrypt(
-            string input,
-            string? key, string?
-            paddingModeStr,
-            int keyLength,
-            string? iv,
-            string mode,
-            string? outputType = "base64",
-            string? keyIvType = "text")
+        string kind = mode?.ToUpperInvariant() ?? "ECB";
+        if (kind is not ("ECB" or "CBC"))
+            throw new ArgumentException(LocalizationRegistry.Get("Encrypt.Msg_InvalidMode", kind));
+        if (kind == "CBC" && string.IsNullOrEmpty(iv))
+            throw new ArgumentException(LocalizationRegistry.Get("Encrypt.Msg_CbcNeedsIv"));
+        IBlockCipherPadding blockPadding = padding?.ToUpperInvariant() switch
         {
-            byte[] cipherBytes = outputType switch
-            {
-                "base64" => Convert.FromBase64String(input),
-                "hex" => Hex.Decode(input),
-                _ => throw new NotSupportedException($"Unsupported output type: {outputType}")
-            };
+            null or "" or "PKCS7" => new Pkcs7Padding(),
+            "ISO10126" => new ISO10126d2Padding(),
+            "ZEROBYTE" => new ZeroBytePadding(),
+            _ => throw new ArgumentException(LocalizationRegistry.Get("Encrypt.Msg_InvalidPadding", padding!))
+        };
 
-            var (keyBytes, ivBytes) = ParseKeyIv(key, iv, keyIvType);
-            IBlockCipherPadding padding = GetPadding(paddingModeStr);
-            IBufferedCipher cipher = CreateCipher(mode, ivBytes, keyBytes, padding, false);
-
-            byte[] outputBytes = new byte[cipher.GetOutputSize(cipherBytes.Length)];
-            int length = cipher.ProcessBytes(cipherBytes, 0, cipherBytes.Length, outputBytes, 0);
-            cipher.DoFinal(outputBytes, length);
-            return Encoding.UTF8.GetString(outputBytes);
-        }
-
-        public string Encrypt(
-            string input,
-            string? key,
-            string? paddingModeStr,
-            int keyLength,
-            string? iv,
-            string mode,
-            string? outputType = "base64",
-            string? keyIvType = "text")
+        byte[] keyBytes = CipherTextEncoding.Decode(key, keyIvType);
+        IBufferedCipher cipher;
+        try
         {
-            var (keyBytes, ivBytes) = ParseKeyIv(key, iv, keyIvType);
-            byte[] data = Encoding.UTF8.GetBytes(input);
-            IBlockCipherPadding paddingMode = GetPadding(paddingModeStr);
-            IBufferedCipher cipher = CreateCipher(mode, ivBytes, keyBytes, paddingMode, true);
-
-            byte[] outputBytes = new byte[cipher.GetOutputSize(data.Length)];
-            int length = cipher.ProcessBytes(data, 0, data.Length, outputBytes, 0);
-            int finalLen = cipher.DoFinal(outputBytes, length);
-
-            int actualLen = length + finalLen;
-            return outputType switch
+            byte[] vector = kind == "CBC" ? CipherTextEncoding.Decode(iv, keyIvType) : [];
+            if (keyBytes.Length != 16 || kind == "CBC" && vector.Length != 16)
+                throw new ArgumentException(LocalizationRegistry.Get("Encrypt.Msg_Sm4Length"));
+            var engine = new SM4Engine();
+            var parameter = new KeyParameter(keyBytes);
+            if (kind == "CBC")
             {
-                "base64" => Convert.ToBase64String(outputBytes, 0, actualLen),
-                "hex" => Hex.ToHexString(outputBytes, 0, actualLen),
-                _ => throw new NotSupportedException($"Unsupported output type: {outputType}")
-            };
-        }
-
-        private static (byte[] key, byte[] iv) ParseKeyIv(string? key, string? iv, string? keyIvType)
-        {
-            byte[] keyBytes, ivBytes;
-            switch (keyIvType)
-            {
-                case "hex":
-                    keyBytes = Hex.Decode(key);
-                    ivBytes = Hex.Decode(iv);
-                    break;
-                case "text":
-                    keyBytes = Encoding.UTF8.GetBytes(key);
-                    ivBytes = Encoding.UTF8.GetBytes(iv);
-                    break;
-                case "base64":
-                    keyBytes = Convert.FromBase64String(key);
-                    ivBytes = Convert.FromBase64String(iv);
-                    break;
-                default:
-                    throw new ArgumentException($"Unsupported keyIvType: {keyIvType}");
-            }
-            if (keyBytes.Length != 16)
-                throw new ArgumentException($"SM4 key must be 16 bytes, got {keyBytes.Length}");
-            if (ivBytes.Length != 16)
-                throw new ArgumentException($"SM4 IV must be 16 bytes, got {ivBytes.Length}");
-            return (keyBytes, ivBytes);
-        }
-
-        private static IBufferedCipher CreateCipher(string mode, byte[]? ivBytes, byte[] keyBytes, IBlockCipherPadding padding, bool forEncryption)
-        {
-            IBlockCipher engine = new SM4Engine();
-            string modeUpper = mode?.ToUpper() ?? "ECB";
-            if (modeUpper == "ECB")
-            {
-                var cipher = new PaddedBufferedBlockCipher(engine, padding);
-                cipher.Init(forEncryption, new KeyParameter(keyBytes));
-                return cipher;
-            }
-            else if (modeUpper == "CBC")
-            {
-                if (ivBytes is null || ivBytes.Length == 0)
-                {
-                    throw new ArgumentException("CBC mode requires a non-null IV.");
-                }
-                var cipher = new PaddedBufferedBlockCipher(new CbcBlockCipher(engine), padding);
-                cipher.Init(forEncryption, new ParametersWithIV(new KeyParameter(keyBytes), ivBytes));
-                return cipher;
+                cipher = new PaddedBufferedBlockCipher(new CbcBlockCipher(engine), blockPadding);
+                cipher.Init(encrypt, new ParametersWithIV(parameter, vector));
             }
             else
             {
-                throw new ArgumentException($"Unsupported mode: {mode}. Supported: ECB, CBC.");
+                cipher = new PaddedBufferedBlockCipher(engine, blockPadding);
+                cipher.Init(encrypt, parameter);
             }
         }
+        finally { CryptographicOperations.ZeroMemory(keyBytes); }
 
-        private IBlockCipherPadding GetPadding(string paddingMode)
+        byte[] input = encrypt ? CipherTextEncoding.Utf8.GetBytes(text) : CipherTextEncoding.Decode(text, outputType);
+        byte[] output = new byte[cipher.GetOutputSize(input.Length)];
+        try
         {
-            if (string.IsNullOrEmpty(paddingMode))
-            {
-                return new Pkcs7Padding();
-            }
-
-            switch (paddingMode.ToUpper())
-            {
-                case "PKCS7":
-                    return new Pkcs7Padding();
-                case "ISO10126":
-                    return new ISO10126d2Padding();
-                case "ZEROBYTE":
-                    return new ZeroBytePadding();
-                default:
-                    throw new ArgumentException($"Unsupported padding: {paddingMode}. Supported: PKCS7, ISO10126, ZEROBYTE.");
-            }
+            int length = cipher.ProcessBytes(input, 0, input.Length, output, 0);
+            length += cipher.DoFinal(output, length);
+            // 仅使用库返回的有效区间，不能靠 TrimEnd 去掉合法的结尾空字符。
+            return encrypt ? CipherTextEncoding.Encode(output.AsSpan(0, length), outputType)
+                : CipherTextEncoding.Utf8.GetString(output, 0, length);
         }
+        finally { CryptographicOperations.ZeroMemory(encrypt ? input : output); }
     }
 }

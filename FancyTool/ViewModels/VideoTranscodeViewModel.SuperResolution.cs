@@ -91,47 +91,57 @@ public partial class VideoTranscodeViewModel
         InstallVideoSrAccelerationCommand.NotifyCanExecuteChanged();
         StartTranscodeCommand.NotifyCanExecuteChanged();
     }
-    private bool CanInstallVideoSr() => !IsBusy && !IsSrInstalling && _videoSrService != null;
+    private bool CanInstallVideoSr() => CanModify() && !IsSrInstalling && _videoSrService != null;
 
     [RelayCommand(CanExecute = nameof(CanInstallVideoSr))]
-    private async Task InstallVideoSrModel()
+    private Task InstallVideoSrModel() => InstallVideoSrAsync(hardware: false);
+
+    [RelayCommand(CanExecute = nameof(CanInstallVideoSr))]
+    private Task InstallVideoSrAcceleration() => InstallVideoSrAsync(hardware: true);
+
+    private async Task InstallVideoSrAsync(bool hardware)
     {
-        if (_videoSrService == null) return;
+        if (!CanInstallVideoSr() || _videoSrService == null) return;
+        using var work = _activity.Begin();
         IsSrInstalling = true;
+        IsSrHardwareInstalling = hardware;
         using var cancellation = _srInstallCts = new CancellationTokenSource();
         try
         {
-            await _videoSrService.EnsureModelAsync(VideoModels[VideoSrModelIndex], cancellation.Token);
-            SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_ModelReady");
+            if (hardware)
+            {
+                cancellation.CancelAfter(TimeSpan.FromMinutes(15));
+                SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallingHardware");
+                await _videoSrService.InstallAccelerationAsync(cancellation.Token);
+            }
+            else await _videoSrService.EnsureModelAsync(VideoModels[VideoSrModelIndex], cancellation.Token);
+            if (!IsStopping)
+                SrDownloadText = LocalizationRegistry.Get(hardware ? "VideoTranscode.Sr_HardwareReady" : "VideoTranscode.Sr_ModelReady");
         }
-        catch (OperationCanceledException) { SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled"); }
-        catch (Exception ex) { SrDownloadText = ex.Message; _notificationService.ShowError(ex.Message); }
-        finally { _srInstallCts = null; if (!_isDisposed) IsSrInstalling = false; }
-    }
-
-    [RelayCommand(CanExecute = nameof(CanInstallVideoSr))]
-    private async Task InstallVideoSrAcceleration()
-    {
-        if (_videoSrService == null) return;
-        IsSrHardwareInstalling = IsSrInstalling = true;
-        using var cancellation = _srInstallCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-        try
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallingHardware");
-            await _videoSrService.InstallAccelerationAsync(cancellation.Token);
-            SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_HardwareReady");
+            if (!IsStopping) SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled");
         }
-        catch (OperationCanceledException) { SrDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled"); }
-        catch (Exception ex) { SrDownloadText = ex.Message; if (!_isDisposed) _notificationService.ShowError(ex.Message); }
-        finally { _srInstallCts = null; if (!_isDisposed) { IsSrInstalling = false; IsSrHardwareInstalling = false; } }
+        catch (Exception ex)
+        {
+            if (IsStopping) return;
+            SrDownloadText = ex.Message;
+            _notificationService.ShowError(ex.Message);
+        }
+        finally
+        {
+            _srInstallCts = null;
+            IsSrInstalling = false;
+            IsSrHardwareInstalling = false;
+        }
     }
 
     [RelayCommand]
-    private void CancelSrInstallation() => _srInstallCts?.Cancel();
+    private void CancelSrInstallation() => UiOperationTracker.Cancel(_srInstallCts);
 
     private void OnSrDownloadChanged(ModelDownloadProgress progress) => Dispatcher.UIThread.Post(() =>
     {
-        if (_isDisposed) return;
+        if (IsStopping) return;
         SrDownloadProgress = progress.TotalBytes is > 0 ? Math.Clamp(progress.BytesDownloaded / (double)progress.TotalBytes, 0, 1) : 0;
         SrDownloadText = progress.Stage == ModelDownloadStage.Done ? LocalizationRegistry.Get("VideoTranscode.Sr_ModelReady")
             : progress.Message ?? $"{progress.FileName} · {progress.BytesDownloaded / 1048576.0:0.0} MB";
@@ -140,7 +150,7 @@ public partial class VideoTranscodeViewModel
 
     private void OnSrDeviceChanged(VideoSrDevice device) => Dispatcher.UIThread.Post(() =>
     {
-        if (_isDisposed) return;
+        if (IsStopping) return;
         VideoSrDeviceText = device.Name + (device.FallbackReason != null ? " · " + LocalizationRegistry.Get("VideoTranscode.Sr_Fallback") : "");
     });
 }

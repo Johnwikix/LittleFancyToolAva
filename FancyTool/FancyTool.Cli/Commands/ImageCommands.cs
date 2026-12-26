@@ -1,4 +1,5 @@
 using FancyToolAva.Services;
+using FancyToolAva.Utils;
 
 namespace FancyToolAva.Cli.Commands;
 
@@ -6,159 +7,88 @@ internal static class ImageCommands
 {
     public static void Register(Dictionary<string, Func<CliContext, Task<int>>> map)
     {
-        map["image base64"] = ImageToBase64Async;
+        map["image base64"] = Base64Commands.EncodeAsync;
         map["image from-base64"] = ImageFromBase64Async;
         map["image convert"] = ConvertAsync;
     }
 
-    private static async Task<int> ImageToBase64Async(CliContext ctx)
-    {
-        string input = ctx.Args.Require("--input", ctx.Zh ? "需要 -i/--input。" : "-i/--input is required.");
-        if (!File.Exists(input)) throw new FileNotFoundException(input);
-        var service = ctx.Get<IImageConversionService>();
-        string? result = await service.ImageToBase64Async(input, ctx.CancellationToken).ConfigureAwait(false);
-        if (result is null) throw new InvalidOperationException("Image could not be read.");
-        if (ctx.Json && ctx.Args.Get("--out") is null) ctx.WriteJson(new { base64 = result });
-        else await ctx.WriteOutputAsync(result, ctx.Args.Get("--out")).ConfigureAwait(false);
-        return 0;
-    }
-
     private static async Task<int> ImageFromBase64Async(CliContext ctx)
     {
-        string base64 = (await ctx.ReadTextAsync().ConfigureAwait(false))!;
-        var service = ctx.Get<IImageConversionService>();
-        byte[]? png = await service.Base64ToPreviewPngAsync(RemoveWhitespace(base64), ctx.CancellationToken).ConfigureAwait(false);
-        if (png is null) throw new InvalidOperationException("Base64 payload is not a decodable image.");
         string? output = ctx.Args.Get("--out");
         if (output is null && !ctx.Json)
             throw new CliUsageException(ctx.Zh ? "需要 -o/--out 指定 PNG 输出路径。" : "-o/--out is required for PNG output.");
+        if (output is not null) ctx.PrepareOutput(output);
+        string base64 = await ctx.ReadTextAsync(ImageConversionService.MaxBase64Chars).ConfigureAwait(false);
+        var service = ctx.Get<IImageConversionService>();
+        byte[] png;
+        try
+        {
+            png = await service.Base64ToPngAsync(base64, ctx.CancellationToken).ConfigureAwait(false);
+        }
+        catch (FormatException)
+        {
+            throw new CliUsageException(ctx.Zh ? "输入不是有效的 Base64。" : "Input is not valid Base64.");
+        }
         await ctx.WriteOutputAsync(png, output).ConfigureAwait(false);
         return 0;
     }
 
-    private static async Task<int> ConvertAsync(CliContext ctx)
+    private static Task<int> ConvertAsync(CliContext ctx)
     {
-        IReadOnlyList<string> inputs = ctx.Args.GetAll("--input");
-        if (inputs.Count == 0) throw new CliUsageException(ctx.Zh ? "需要 -i/--input。" : "-i/--input is required.");
-        string? output = ctx.Args.Get("--out");
-        string? outputDirectory = ctx.Args.Get("--out-dir");
-        if (inputs.Count > 1 && outputDirectory is null)
-            throw new CliUsageException(ctx.Zh ? "批量处理需要 --out-dir。" : "Batch processing requires --out-dir.");
-        if (inputs.Count > 1 && output is not null)
-            throw new CliUsageException(ctx.Zh ? "多个输入不能同时使用 -o/--out。" : "-o/--out cannot be used with multiple inputs.");
-
-        string? formatOption = ctx.Args.Get("--format");
+        var batch = new CliBatch(ctx, BatchInputFormats.Image);
+        string format = (ctx.Args.Get("--format") ?? (batch.Output is null ? "png" : Path.GetExtension(batch.Output).TrimStart('.'))).ToLowerInvariant();
+        format = format switch
+        {
+            "jpeg" => "jpg",
+            "tif" => "tiff",
+            "heif" => "heic",
+            "jpg" or "png" or "gif" or "bmp" or "webp" or "tiff" or "dds" or "jxl" or "heic" or "ico" => format,
+            _ => throw new CliUsageException(ctx.Zh ? $"不支持的图片格式 {format}。" : $"Unsupported image format {format}."),
+        };
         int? maxDimension = ctx.Args.GetNullableInt("--max-dimension");
         int? scalePercent = ctx.Args.GetNullableInt("--scale-percent");
-        string? filter = ctx.Args.Get("--filter");
-        SuperResolutionModel? srModel = ParseSrModel(ctx);
-        int srScale = ctx.Args.GetInt("--sr-scale", 4);
-        if (srScale is not (2 or 4)) throw new CliUsageException("--sr-scale must be 2 or 4.");
+        if (maxDimension <= 0 || scalePercent is <= 0 or > 100 || (maxDimension.HasValue && scalePercent.HasValue))
+            throw new CliUsageException(ctx.Zh
+                ? "请指定正数 --max-dimension 或 1–100 的 --scale-percent。"
+                : "Use a positive --max-dimension or --scale-percent in the range 1–100.");
+        string? filter = ctx.Args.GetChoice("--filter", null, "lanczos", "mitchell", "catrom", "cubic", "triangle", "box");
+        SuperResolutionModel? model = ctx.Args.Get("--sr-model") is { } name ? ModelsCommands.ParseImageModel(name, ctx.Zh) : null;
+        int scale = ctx.Args.GetInt("--sr-scale", 4);
+        if (scale is not (2 or 4))
+            throw new CliUsageException(ctx.Zh ? "--sr-scale 必须为 2 或 4。" : "--sr-scale must be 2 or 4.");
+        if (model is null && (ctx.Args.Has("--sr-scale") || ctx.Args.GetBool("--sr-use-npu")))
+            throw new CliUsageException(ctx.Zh ? "超分选项需要 --sr-model。" : "Super-resolution options require --sr-model.");
         int icoSize = ctx.Args.GetInt("--ico-size", 256);
+        if (!ImageConversionService.AvailableIcoSizes.Contains(icoSize) || (ctx.Args.Has("--ico-size") && format != "ico"))
+            throw new CliUsageException(ctx.Zh ? "请为 ICO 图片指定受支持的尺寸。" : "Use a supported --ico-size for ICO output.");
+        if (format == "ico" && (maxDimension.HasValue || scalePercent.HasValue || filter is not null || model.HasValue))
+            throw new CliUsageException(ctx.Zh ? "ICO 使用 --ico-size 设置尺寸，不支持其他缩放或超分选项。" : "Use --ico-size for ICO. Other scaling and SR options do not apply.");
 
-        ISuperResolutionService? srService = null;
-        if (srModel.HasValue)
-        {
-            srService = ctx.Get<ISuperResolutionService>();
-            srService.PreferNpu = ctx.Args.GetBool("--sr-use-npu");
-        }
+        ISuperResolutionService? sr = null;
+        Task? preparation = null;
         var service = ctx.Get<IImageConversionService>();
-        var results = new List<object>();
-        int failed = 0;
-
-        foreach (string input in inputs)
+        return batch.RunAsync(input => Path.ChangeExtension(input, format), async (input, output, progress) =>
         {
-            if (!File.Exists(input))
+            if (format == "ico")
             {
-                failed++;
-                ctx.Error((ctx.Zh ? "找不到文件: " : "File not found: ") + input);
-                continue;
+                if (!await service.SaveAsIcoAsync(input, output, icoSize, ctx.CancellationToken, batch.Overwrite).ConfigureAwait(false))
+                    throw new InvalidOperationException(ctx.Zh ? "ICO 编码失败。" : "ICO encoding failed.");
+                return;
             }
-            string format = (formatOption ?? (output is null ? "png" : Path.GetExtension(output).TrimStart('.'))).ToLowerInvariant();
-            if (format is not ("jpg" or "jpeg" or "png" or "gif" or "bmp" or "webp" or "heic" or "ico"))
+            if (model.HasValue)
             {
-                failed++;
-                ctx.Error($"Unsupported image format: {format}");
-                continue;
-            }
-            string target;
-            if (output is not null)
-            {
-                target = output;
-                if (Path.GetDirectoryName(target) is { Length: > 0 } parent) Directory.CreateDirectory(parent);
-            }
-            else
-            {
-                Directory.CreateDirectory(outputDirectory!);
-                string stem = Path.GetFileNameWithoutExtension(input);
-                target = UniquePath(Path.Combine(outputDirectory!, stem + "." + (format == "jpeg" ? "jpg" : format)));
-            }
-            if (output is not null && File.Exists(target) && !ctx.Args.GetBool("--force"))
-            {
-                failed++;
-                ctx.Error((ctx.Zh ? "输出文件已存在，使用 --force 覆盖: " : "Output exists; use --force to overwrite: ") + target);
-                continue;
-            }
-
-            try
-            {
-                if (format == "ico")
+                // 无有效输入时不下载模型，批内共享一次准备结果。
+                if (preparation is null)
                 {
-                    bool ok = await service.SaveAsIcoAsync(input, target, icoSize, ctx.CancellationToken).ConfigureAwait(false);
-                    if (!ok) throw new InvalidOperationException("ICO encoding failed.");
+                    ctx.LoadModelPreferences();
+                    sr = ctx.Get<ISuperResolutionService>();
+                    if (ctx.Args.Has("--sr-use-npu")) sr.PreferNpu = ctx.Args.GetBool("--sr-use-npu");
+                    preparation = sr.PrepareModelAsync(model.Value, ctx.CancellationToken);
                 }
-                else
-                {
-                    var progress = ctx.Quiet ? null : new Progress<double>(p => ctx.Progress(p));
-                    await service.ConvertImageFormatAsync(
-                        input, target, format, ctx.CancellationToken, maxDimension, filter, progress,
-                        scalePercent, srModel, srScale, srService).ConfigureAwait(false);
-                    ctx.ProgressDone();
-                }
-                results.Add(new { input, output = target, format, success = true, error = (string?)null });
-                if (!ctx.Json) ctx.WriteResult(target);
+                await preparation.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                failed++;
-                ctx.ProgressDone();
-                ctx.Error((ctx.Zh ? "转换失败: " : "Conversion failed: ") + input + " - " + ex.Message);
-                results.Add(new { input, output = target, format, success = false, error = ex.Message });
-            }
-        }
-
-        if (ctx.Json && inputs.Count > 1) ctx.WriteJson(new { failed, results });
-        else if (ctx.Json && results.Count == 1) ctx.WriteJson(results[0]);
-        return failed == 0 ? 0 : 1;
+            await service.ConvertImageFormatAsync(input, output, format, ctx.CancellationToken, maxDimension, filter, progress,
+                scalePercent, model, scale, sr, batch.Overwrite).ConfigureAwait(false);
+        }, format);
     }
-
-    private static string UniquePath(string path)
-    {
-        if (!File.Exists(path)) return path;
-        string directory = Path.GetDirectoryName(path) ?? ".";
-        string stem = Path.GetFileNameWithoutExtension(path);
-        string extension = Path.GetExtension(path);
-        for (int i = 1; ; i++)
-        {
-            string candidate = Path.Combine(directory, $"{stem}_{i}{extension}");
-            if (!File.Exists(candidate)) return candidate;
-        }
-    }
-
-    private static SuperResolutionModel? ParseSrModel(CliContext ctx)
-    {
-        string? value = ctx.Args.Get("--sr-model");
-        if (value is null) return null;
-        return value.ToLowerInvariant() switch
-        {
-            "realesrgan-x4plus" or "realesrgan-x4plus-fp16" => SuperResolutionModel.RealEsrganX4Plus,
-            "realesrgan-x4plus-anime" => SuperResolutionModel.RealEsrganX4PlusAnime,
-            "realesr-general-x4v3" or "realesrgan-general-x4v3" => SuperResolutionModel.RealEsrganGeneralX4V3,
-            "clearreality" or "span-clearreality" or "4x-clearrealityv1" => SuperResolutionModel.SpanClearRealityV1,
-            _ => throw new CliUsageException($"Unknown --sr-model: {value}"),
-        };
-    }
-
-    private static string RemoveWhitespace(string text) => new(text.Where(c => !char.IsWhiteSpace(c)).ToArray());
 }

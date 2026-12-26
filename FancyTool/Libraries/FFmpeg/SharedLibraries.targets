@@ -1,0 +1,25 @@
+<Project>
+  <!-- 两个入口必须随包携带相同的六个 ABI 文件，避免仅有 avcodec 时构建成功、首次调用才报错。 -->
+  <PropertyGroup>
+    <_FFmpegPlatform Condition="'$(RuntimeIdentifier)' == 'win-x64' or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('windows')))">win</_FFmpegPlatform>
+    <_FFmpegPlatform Condition="'$(RuntimeIdentifier)' == 'linux-x64'">linux</_FFmpegPlatform>
+    <_FFmpegDirectory>$(MSBuildThisFileDirectory)$(_FFmpegPlatform)-x64/</_FFmpegDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <_FFmpegLibraryName Condition="'$(_FFmpegPlatform)' == 'win'"
+                        Include="avcodec-63.dll;avfilter-12.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll" />
+    <_FFmpegLibraryName Condition="'$(_FFmpegPlatform)' == 'linux'"
+                        Include="libavcodec.so.63;libavfilter.so.12;libavformat.so.63;libavutil.so.61;libswresample.so.7;libswscale.so.10" />
+    <_FFmpegLibrary Include="@(_FFmpegLibraryName->'$(_FFmpegDirectory)%(Identity)')" />
+    <None Include="@(_FFmpegLibrary)" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)">
+      <LinuxFileMode Condition="'$(_FFmpegPlatform)' == 'linux'">755</LinuxFileMode>
+    </None>
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.txt" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" Link="Licenses/FFmpeg.txt" />
+  </ItemGroup>
+  <Target Name="EnsureFFmpegSharedLibraries" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="!Exists('%(_FFmpegLibrary.Identity)')" Code="FT1001"
+           Text="缺少 FFmpeg shared 库 %(_FFmpegLibrary.Identity)。请先运行 pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform $(_FFmpegPlatform)（来源与 SHA-256 见 Libraries/FFmpeg/BUILD_INFO.md）。" />
+  </Target>
+</Project>

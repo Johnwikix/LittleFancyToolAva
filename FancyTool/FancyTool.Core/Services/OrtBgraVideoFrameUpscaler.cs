@@ -61,7 +61,7 @@ internal sealed unsafe class OrtBgraVideoFrameUpscaler : IVideoFrameUpscaler, IV
                 _inputs = [OrtValue.CreateTensorValueFromMemory(_input, [1, window, window, 4])];
                 _outputs = [OrtValue.CreateTensorValueFromMemory(_output, [1, _tile * 2, _tile * 2])];
             }
-            if (device.UsesTensorRt && Environment.GetEnvironmentVariable("FANCYTOOL_VIDEO_CUDA") != "0")
+            if (device.TensorRtDeviceId.HasValue && Environment.GetEnvironmentVariable("FANCYTOOL_VIDEO_CUDA") != "0")
                 _cuda = new VideoCudaTensor(_session, device, window);
             _inputNames = [_session.InputNames.Single()];
             _outputNames = [_session.OutputNames.Single()];

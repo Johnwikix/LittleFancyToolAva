@@ -2,32 +2,68 @@ using FancyToolAva.Models;
 using FancyToolAva.Utils;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Text;
 
 namespace FancyToolAva.Services
 {
-    public class TcpServerService : ITcpServerService, IDisposable
+    public class TcpServerService : ITcpServerService
     {
-        private TcpListener? _listener;
-        private TcpClient? _client;
-        private readonly List<TcpClient> _clients = [];
-        private CancellationTokenSource? _cts;
-        private bool _isServerMode;
-        private bool _disposed;
-        private int _frameBreakInterval = 20;
-        private bool _enableFrameBreak;
-        private readonly ConcurrentDictionary<string, ClientBuffer> _clientBuffers = [];
+        // 每次启动有独立的连接集合。旧读取循环和 UI 队列只能清理自己的连接。
+        private sealed class Run(bool isServer)
+        {
+            public bool IsServer { get; } = isServer;
+            public bool Running { get; set; }
+            public TcpListener? Listener { get; set; }
+            public TcpClient? ConnectingClient { get; set; }
+            public Dictionary<string, Peer> Peers { get; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed class Peer(TcpClient client, string endpoint, TerminalFrameBuffer frames) : IDisposable
+        {
+            public TcpClient Client { get; } = client;
+            public string Endpoint { get; } = endpoint;
+            public TerminalFrameBuffer Frames { get; } = frames;
+
+            // 手动与定时发送可以同时触发，同一字节流的两次写入必须串行。
+            public SemaphoreSlim Writer { get; } = new(1, 1);
+            private TerminalTextDecoder? _decoder;
+
+            public void PublishText(byte[] bytes, Action<string>? receiver, bool flush = false)
+            {
+                if (receiver is null)
+                {
+                    _decoder = null;
+                    return;
+                }
+                if (flush && _decoder is null) return;
+                _decoder ??= new TerminalTextDecoder(Encoding.UTF8, $"[{Endpoint}] ");
+                string message = _decoder.Decode(bytes, flush);
+                if (message.Length > 0) receiver(message);
+            }
+
+            public void Dispose()
+            {
+                Client.Dispose();
+                Frames.Dispose();
+                // 在途的 WriteAsync 仍需 Release。Writer 不创建 WaitHandle，随连接回收。
+            }
+        }
+
+        private readonly Lock _gate = new();
+        private readonly TerminalOperations _operations = new();
         private readonly ILogger<TcpServerService> _logger;
         private readonly IUiDispatcher _dispatcher;
-        private bool _isStopping;
+        private Run? _current;
+        private bool _disposed;
+        private volatile int _frameBreakInterval = 20;
+        private volatile bool _enableFrameBreak;
 
-        public bool IsRunning => _isServerMode ? _listener != null : IsConnected;
-        public bool IsConnected => _client?.Connected ?? false;
-
+        public bool IsRunning { get { lock (_gate) return _current is { Running: true }; } }
+        public bool HasClients { get { lock (_gate) return _current is { IsServer: true, Peers.Count: > 0 }; } }
+        public bool IsConnected { get { lock (_gate) return _current is { IsServer: false, Running: true }; } }
         public ObservableCollection<string> ConnectedClients { get; } = [];
 
         public event Action<byte[]>? BytesReceived;
@@ -40,7 +76,6 @@ namespace FancyToolAva.Services
         {
             _logger = logger;
             _dispatcher = dispatcher ?? ImmediateUiDispatcher.Instance;
-            _logger.LogInformation("TcpServerService created");
         }
 
         public bool EnableFrameBreak
@@ -50,579 +85,429 @@ namespace FancyToolAva.Services
             {
                 if (_enableFrameBreak == value) return;
                 _enableFrameBreak = value;
-                if (!value) FlushAllBuffers();
+                if (value) return;
+                Peer[] peers;
+                lock (_gate) peers = _current is null ? [] : [.. _current.Peers.Values];
+                foreach (var peer in peers) peer.Frames.Flush();
             }
         }
 
-        public void SetFrameBreakInterval(int ms)
-        {
-            _frameBreakInterval = Math.Max(10, ms);
-        }
+        public void SetFrameBreakInterval(int ms) => _frameBreakInterval = Math.Max(10, ms);
 
         public async Task StartServerAsync(string address, int port, CancellationToken ct)
         {
+            var run = BeginRun(isServer: true);
             try
             {
-                StopServer();
-                _isServerMode = true;
-                _isStopping = false;
-
-                var bind = BindEndpoint.ForTcp(address, port);
-
-                await Task.Run(() =>
+                var ip = BindEndpoint.RequireAddress(address);
+                var listener = await Task.Run(() =>
                 {
-                    ct.ThrowIfCancellationRequested();
-                    _listener = new TcpListener(bind.Address, bind.Port);
-                    _listener.Start();
-                    ct.ThrowIfCancellationRequested();
+                    // 校验、绑定与登记不可分开。旧启动若在 Stop 后才获得调度，绝不能临时抢占新监听端口。
+                    lock (_gate)
+                    {
+                        CheckStartup(run, ct);
+                        var candidate = new TcpListener(ip, port);
+                        try
+                        {
+                            candidate.Start();
+                            ct.ThrowIfCancellationRequested();
+                            run.Listener = candidate;
+                            run.Running = true;
+                            return candidate;
+                        }
+                        catch
+                        {
+                            candidate.Dispose();
+                            throw;
+                        }
+                    }
                 }, ct).ConfigureAwait(false);
 
-                _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-                _logger.LogInformation("TCP server started: {Address}:{Port}", bind.Address, bind.Port);
-                var startedMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_Started", bind.Address, bind.Port);
-                StatusChanged?.Invoke(startedMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Connected, startedMsg, endpoint: $"{bind.Address}:{bind.Port}"));
-
-                _ = AcceptClientsAsync(_cts.Token);
+                string message = LocalizationRegistry.Get("ServiceStatus.Tcp_Started", ip, port);
+                Publish(run, ConnectionEventType.Connected, message, endpoint: new IPEndPoint(ip, port).ToString());
+                _ = _operations.Track(AcceptClientsAsync(run, listener));
             }
-            catch (OperationCanceledException)
+            catch (Exception ex)
             {
-                SafeCleanupListener();
-                _logger.LogWarning("TCP server start cancelled: {Address}:{Port}", address, port);
-                var cancelMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_StartCancelled");
-                StatusChanged?.Invoke(cancelMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, cancelMsg));
+                FailStartup(run, ex, server: true);
                 throw;
-            }
-            catch (Exception ex)
-            {
-                SafeCleanupListener();
-                _logger.LogError(ex, "TCP server start failed: {Address}:{Port}", address, port);
-                var failMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_StartFail", ex.Message);
-                StatusChanged?.Invoke(failMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, failMsg, ex));
-                throw;
-            }
-        }
-
-        private void SafeCleanupListener()
-        {
-            try
-            {
-                _listener?.Stop();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "TCP listener safe cleanup error");
-            }
-            finally
-            {
-                _listener = null;
-            }
-        }
-
-        public void StopServer()
-        {
-            _isStopping = true;
-            bool wasRunning = _listener != null;
-            try
-            {
-                _cts?.Cancel();
-                _cts?.Dispose();
-                _cts = null;
-
-                lock (_clients)
-                {
-                    foreach (var c in _clients)
-                    {
-                        try { c.Close(); } catch { }
-                    }
-                    _clients.Clear();
-                }
-                ConnectedClients.Clear();
-                CleanupAllClientBuffers();
-
-                _listener?.Stop();
-                _listener = null;
-
-                _client?.Close();
-                _client = null;
-
-                _logger.LogInformation("TCP server stopped by user");
-                var stoppedMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_Stopped");
-                StatusChanged?.Invoke(stoppedMsg);
-                if (wasRunning)
-                {
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.Disconnected, stoppedMsg));
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "TCP server stop error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_StopError", ex.Message));
             }
         }
 
         public async Task ConnectClientAsync(string address, int port, CancellationToken ct)
         {
+            var run = BeginRun(isServer: false);
             try
             {
-                DisconnectClient();
-                _isServerMode = false;
-                _isStopping = false;
+                TcpClient client;
+                lock (_gate)
+                {
+                    CheckStartup(run, ct);
+                    run.ConnectingClient = client = new TcpClient { NoDelay = true };
+                }
+                await client.ConnectAsync(address, port, ct).ConfigureAwait(false);
+                var peer = CreatePeer(run, client);
+                lock (_gate)
+                {
+                    CheckStartup(run, ct);
+                    run.Peers.Add(peer.Endpoint, peer);
+                    run.ConnectingClient = null;
+                    run.Running = true;
+                }
 
-                _client = new TcpClient();
-                _client.NoDelay = true;
-                await _client.ConnectAsync(address, port, ct);
-
-                EnableTcpKeepAlive(_client);
-
-                _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-                _logger.LogInformation("TCP client connected: {Address}:{Port}", address, port);
-                var connMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_Connected", address, port);
-                StatusChanged?.Invoke(connMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Connected, connMsg, endpoint: $"{address}:{port}"));
-
-                _ = ReceiveLoopAsync(_client, _cts.Token);
+                string message = LocalizationRegistry.Get("ServiceStatus.Tcp_Connected", address, port);
+                Publish(run, ConnectionEventType.Connected, message, endpoint: peer.Endpoint);
+                _ = _operations.Track(ReceiveLoopAsync(run, peer));
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "TCP client connect failed: {Address}:{Port}", address, port);
-                var failMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_ConnectFail", ex.Message);
-                StatusChanged?.Invoke(failMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, failMsg, ex));
+                FailStartup(run, ex, server: false);
                 throw;
             }
         }
 
-        public void DisconnectClient()
-        {
-            _isStopping = true;
-            bool wasConnected = _client != null;
-            try
-            {
-                _cts?.Cancel();
-                _cts?.Dispose();
-                _cts = null;
+        public void StopServer() => Stop();
 
-                _client?.Close();
-                _client = null;
-
-                _logger.LogInformation("TCP client disconnected by user");
-                var discMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_Disconnected");
-                StatusChanged?.Invoke(discMsg);
-                if (wasConnected)
-                {
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.Disconnected, discMsg));
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "TCP client disconnect error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_DisconnectError", ex.Message));
-            }
-        }
+        public void DisconnectClient() => Stop();
 
         public void DisconnectClient(string endpoint)
         {
-            try
+            Run? run;
+            Peer? peer;
+            lock (_gate)
             {
-                TcpClient? target = null;
-                lock (_clients)
-                {
-                    target = _clients.FirstOrDefault(c =>
-                        c.Client?.RemoteEndPoint?.ToString() == endpoint);
-                    if (target != null)
-                    {
-                        _clients.Remove(target);
-                    }
-                }
-
-                if (target != null)
-                {
-                    CleanupClientBuffer(endpoint);
-                    try { target.Close(); } catch { }
-                    _dispatcher.Post(() => ConnectedClients.Remove(endpoint));
-                    _logger.LogInformation("TCP server disconnected client: {Endpoint}", endpoint);
-                    var msg = LocalizationRegistry.Get("ServiceStatus.Tcp_ClientDisconnected", endpoint);
-                    StatusChanged?.Invoke(msg);
-                    // 监听仍在继续，这只是下挂的一个客户端离开：与自然断开同一事件，页面不会把它当成"服务端已停止"。
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.ClientDisconnected, msg, endpoint: endpoint));
-                }
+                run = _current;
+                if (run is not { IsServer: true } || !run.Peers.TryGetValue(endpoint, out peer)) return;
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "TCP disconnect client error: {Endpoint}", endpoint);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_ClientDisconnectError", ex.Message));
-            }
+            RemovePeer(run, peer, ConnectionEventType.ClientDisconnected,
+                LocalizationRegistry.Get("ServiceStatus.Tcp_ClientDisconnected", endpoint));
         }
 
-        public async Task SendAsync(string data, bool isHex, string? targetClient = null)
+        public async Task SendAsync(string data, bool isHex, string? targetClient = null, CancellationToken ct = default)
         {
-            try
+            ct.ThrowIfCancellationRequested();
+            Run run;
+            Peer[] targets;
+            lock (_gate)
             {
-                byte[] bytes;
-                if (isHex)
-                {
-                    if (!ToolMethod.TryHexStringToBytes(data, out bytes))
-                    {
-                        var hexMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_HexInvalid");
-                        StatusChanged?.Invoke(hexMsg);
-                        ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                            ConnectionEventType.Error, hexMsg));
-                        return;
-                    }
-                }
+                if (_current is not { Running: true })
+                    throw new InvalidOperationException(LocalizationRegistry.Get("ServiceStatus.Tcp_NotConnected"));
+                run = _current;
+                if (run.IsServer && targetClient is not null)
+                    targets = run.Peers.TryGetValue(targetClient, out var peer) ? [peer] : [];
                 else
-                {
-                    bytes = Encoding.UTF8.GetBytes(data);
-                }
-
-                if (_isServerMode)
-                {
-                    List<TcpClient> targets;
-                    lock (_clients)
-                    {
-                        targets = _clients.Where(c => c.Connected).ToList();
-                        if (targetClient != null)
-                            targets = targets.Where(c => c.Client?.RemoteEndPoint?.ToString() == targetClient).ToList();
-                    }
-                    if (targets.Count == 0)
-                    {
-                        StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_NoClients"));
-                        return;
-                    }
-                    foreach (var c in targets)
-                    {
-                        try
-                        {
-                            var stream = c.GetStream();
-                            await stream.WriteAsync(bytes).ConfigureAwait(false);
-                        }
-                        catch (IOException ex)
-                        {
-                            _logger.LogWarning(ex, "TCP send to client failed, client may be disconnected");
-                            var ep = c.Client?.RemoteEndPoint?.ToString();
-                            if (ep != null)
-                                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                                    ConnectionEventType.Lost, LocalizationRegistry.Get("ServiceStatus.Tcp_ClientLost", ep), ex, ep));
-                        }
-                        catch (SocketException ex)
-                        {
-                            _logger.LogWarning(ex, "TCP send socket error to client");
-                            var ep = c.Client?.RemoteEndPoint?.ToString();
-                            if (ep != null)
-                                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                                    ConnectionEventType.PingTimeout, LocalizationRegistry.Get("ServiceStatus.Tcp_ClientTimeout", ep), ex, ep));
-                        }
-                    }
-                    DataSent?.Invoke(bytes);
-                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_ServerSent", bytes.Length));
-                }
-                else if (_client?.Connected == true)
-                {
-                    try
-                    {
-                        var stream = _client.GetStream();
-                        await stream.WriteAsync(bytes).ConfigureAwait(false);
-                        await stream.FlushAsync().ConfigureAwait(false);
-                    }
-                    catch (IOException ex)
-                    {
-                        _logger.LogError(ex, "TCP client send IOException - connection lost");
-                        RaiseLost(LocalizationRegistry.Get("ServiceStatus.Tcp_SendLost"));
-                        return;
-                    }
-                    catch (SocketException ex)
-                    {
-                        _logger.LogError(ex, "TCP client send SocketException");
-                        RaiseLost(LocalizationRegistry.Get("ServiceStatus.Tcp_ConnectionError", ex.Message), ex);
-                        return;
-                    }
-                    DataSent?.Invoke(bytes);
-                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_Sent", bytes.Length));
-                }
-                else
-                {
-                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_NotConnected"));
-                }
+                    targets = [.. run.Peers.Values];
             }
-            catch (Exception ex)
+            if (targets.Length == 0)
+                throw new InvalidOperationException(LocalizationRegistry.Get("ServiceStatus.Tcp_NoClients"));
+
+            byte[] bytes;
+            if (isHex)
             {
-                _logger.LogError(ex, "TCP send error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_SendFail", ex.Message));
+                if (!ToolMethod.TryHexStringToBytes(data, out bytes) || bytes.Length == 0)
+                    throw new FormatException(LocalizationRegistry.Get("ServiceStatus.Tcp_HexInvalid"));
             }
+            else bytes = Encoding.UTF8.GetBytes(data);
+
+            if (targets.Length == 1)
+            {
+                await WritePeerAsync(run, targets[0], bytes, throwOnFailure: true, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // 同一帧由所有目标共享，各连接独立排队。慢客户端不能阻塞其它连接收到广播。
+                // 仍要等待全部写入结束才能返回，定时发送不会按慢端积压后续帧。
+                var writes = new Task<bool>[targets.Length];
+                for (int i = 0; i < targets.Length; i++)
+                    writes[i] = WritePeerAsync(run, targets[i], bytes, throwOnFailure: false, ct).AsTask();
+                var delivered = await Task.WhenAll(writes).ConfigureAwait(false);
+                if (!delivered.Contains(true)) throw new IOException(LocalizationRegistry.Get("ServiceStatus.Tcp_SendLost"));
+            }
+            if (!IsCurrent(run)) return;
+            DataSent?.Invoke(bytes);
+            StatusChanged?.Invoke(LocalizationRegistry.Get(run.IsServer
+                ? "ServiceStatus.Tcp_ServerSent" : "ServiceStatus.Tcp_Sent", bytes.Length));
         }
 
-        private void RaiseLost(string message, Exception? ex = null)
+        private async ValueTask<bool> WritePeerAsync(Run run, Peer peer, byte[] bytes, bool throwOnFailure, CancellationToken ct)
         {
-            StatusChanged?.Invoke(message);
-            ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                ConnectionEventType.Lost, message, ex));
-        }
-
-        private void EnableTcpKeepAlive(TcpClient client)
-        {
+            await peer.Writer.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var socket = client.Client;
-                if (socket == null) return;
-
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                {
-                    byte[] keepAliveValues = new byte[12];
-                    BitConverter.GetBytes(1).CopyTo(keepAliveValues, 0);
-                    BitConverter.GetBytes(10_000).CopyTo(keepAliveValues, 4);
-                    BitConverter.GetBytes(3_000).CopyTo(keepAliveValues, 8);
-                    socket.IOControl(IOControlCode.KeepAliveValues, keepAliveValues, null);
-                }
+                await peer.Client.GetStream().WriteAsync(bytes, ct).ConfigureAwait(false);
+                return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException)
             {
-                _logger.LogWarning(ex, "Failed to configure TCP KeepAlive");
-            }
-        }
-
-        private async Task AcceptClientsAsync(CancellationToken ct)
-        {
-            try
-            {
-                while (!ct.IsCancellationRequested && _listener != null)
-                {
-                    var client = await _listener.AcceptTcpClientAsync(ct);
-                    client.NoDelay = true;
-                    EnableTcpKeepAlive(client);
-
-                    var endpoint = client.Client?.RemoteEndPoint?.ToString() ?? LocalizationRegistry.Get("ServiceStatus.Tcp_Unknown");
-
-                    lock (_clients)
-                    {
-                        _clients.Add(client);
-                    }
-
-                    await _dispatcher.InvokeAsync(() => ConnectedClients.Add(endpoint));
-
-                    _logger.LogInformation("TCP client connected: {Endpoint}", endpoint);
-                    var msg = LocalizationRegistry.Get("ServiceStatus.Tcp_ClientConnected", endpoint);
-                    StatusChanged?.Invoke(msg);
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.ClientConnected, msg, endpoint: endpoint));
-
-                    _ = ReceiveLoopAsync(client, ct);
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (ObjectDisposedException) { }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "TCP accept clients error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_AcceptError", ex.Message));
-            }
-        }
-
-        private async Task ReceiveLoopAsync(TcpClient client, CancellationToken ct)
-        {
-            var endpoint = client.Client?.RemoteEndPoint?.ToString() ?? LocalizationRegistry.Get("ServiceStatus.Tcp_Unknown");
-            try
-            {
-                byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
-                var stream = client.GetStream();
-
-                while (!ct.IsCancellationRequested && client.Connected)
-                {
-                    int read;
-                    try
-                    {
-                        read = await stream.ReadAsync(buffer.AsMemory(0, 4096), ct);
-                    }
-                    catch (IOException ex)
-                    {
-                        _logger.LogWarning(ex, "TCP receive IOException from {Endpoint}", endpoint);
-                        break;
-                    }
-                    catch (SocketException ex)
-                    {
-                        _logger.LogWarning(ex, "TCP receive SocketException from {Endpoint}", endpoint);
-                        break;
-                    }
-
-                    if (read == 0)
-                    {
-                        _logger.LogInformation("TCP peer closed connection: {Endpoint}", endpoint);
-                        break;
-                    }
-
-                    AppendToClientBuffer(endpoint, buffer, read);
-                }
-                ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
-            }
-            catch (OperationCanceledException) { }
-            catch (ObjectDisposedException) { }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "TCP receive loop error from {Endpoint}", endpoint);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_ReceiveLoopError", ex.Message));
+                ct.ThrowIfCancellationRequested();
+                var message = run.IsServer
+                    ? LocalizationRegistry.Get("ServiceStatus.Tcp_ClientLost", peer.Endpoint)
+                    : LocalizationRegistry.Get("ServiceStatus.Tcp_SendLost");
+                RemovePeer(run, peer, ConnectionEventType.Lost, message, ex);
+                if (throwOnFailure) throw;
+                return false;
             }
             finally
             {
-                FlushClientBuffer(endpoint);
-                await _dispatcher.InvokeAsync(() => ConnectedClients.Remove(endpoint));
-                lock (_clients) { _clients.Remove(client); }
-                CleanupClientBuffer(endpoint);
-                try { client.Close(); } catch { }
-
-                if (!_isServerMode)
-                {
-                    _client = null;
-                    if (!_isStopping)
-                    {
-                        _logger.LogWarning("TCP client connection lost: {Endpoint}", endpoint);
-                        var lostMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_Disconnected");
-                        StatusChanged?.Invoke(lostMsg);
-                        ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                            ConnectionEventType.Lost, lostMsg, endpoint: endpoint));
-                    }
-                }
-                else
-                {
-                    _logger.LogInformation("TCP client disconnected: {Endpoint}", endpoint);
-                    var discMsg = LocalizationRegistry.Get("ServiceStatus.Tcp_ClientDisconnectedEvt", endpoint);
-                    StatusChanged?.Invoke(discMsg);
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.ClientDisconnected, discMsg, endpoint: endpoint));
-                }
+                peer.Writer.Release();
             }
         }
 
-        private class ClientBuffer
+        private Run BeginRun(bool isServer)
         {
-            public List<byte> Buffer { get; } = [];
-            public Timer? Timer { get; set; }
-            public int TimerGen { get; set; }
-        }
-
-        private ClientBuffer GetOrCreateClientBuffer(string endpoint)
-        {
-            return _clientBuffers.GetOrAdd(endpoint, _ => new ClientBuffer());
-        }
-
-        private void AppendToClientBuffer(string endpoint, byte[] rented, int length)
-        {
-            bool shouldFlush = false;
-            var cb = GetOrCreateClientBuffer(endpoint);
-            lock (cb.Buffer)
+            var run = new Run(isServer);
+            Run? previous;
+            lock (_gate)
             {
-                int currentCount = cb.Buffer.Count;
-                CollectionsMarshal.SetCount(cb.Buffer, currentCount + length);
-                var span = CollectionsMarshal.AsSpan(cb.Buffer);
-                rented.AsSpan(0, length).CopyTo(span.Slice(currentCount, length));
-                if (_enableFrameBreak)
-                {
-                    int gen = ++cb.TimerGen;
-                    cb.Timer?.Dispose();
-                    var capturedGen = gen;
-                    cb.Timer = new Timer(OnClientTimerTick, (endpoint, capturedGen), _frameBreakInterval, Timeout.Infinite);
-                }
-                else
-                {
-                    shouldFlush = true;
-                }
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                previous = _current;
+                _current = run;
             }
-            if (shouldFlush) FlushClientBuffer(endpoint);
+            if (previous is not null) Release(previous);
+            return run;
         }
 
-        private void FlushAllBuffers()
+        private void CheckStartup(Run run, CancellationToken ct)
         {
-            foreach (var endpoint in _clientBuffers.Keys.ToArray())
+            ct.ThrowIfCancellationRequested();
+            if (_current != run) throw new OperationCanceledException();
+        }
+
+        private void FailStartup(Run run, Exception ex, bool server)
+        {
+            lock (_gate)
             {
-                if (_clientBuffers.TryGetValue(endpoint, out var cb))
+                if (_current != run) throw new OperationCanceledException(null, ex);
+                _current = null;
+            }
+            Release(run);
+            if (ex is OperationCanceledException) return;
+            _logger.LogWarning(ex, "TCP startup failed");
+            string message = LocalizationRegistry.Get(server
+                ? "ServiceStatus.Tcp_StartFail" : "ServiceStatus.Tcp_ConnectFail", ex.Message);
+            Publish(null, ConnectionEventType.Error, message, ex);
+        }
+
+        private void Stop(bool dispose = false)
+        {
+            Run? run;
+            lock (_gate)
+            {
+                if (dispose) _disposed = true;
+                run = _current;
+                _current = null;
+            }
+            if (run is null) return;
+            Release(run);
+            if (!run.Running) return;
+            var message = LocalizationRegistry.Get(run.IsServer ? "ServiceStatus.Tcp_Stopped" : "ServiceStatus.Tcp_Disconnected");
+            Publish(null, ConnectionEventType.Disconnected, message);
+        }
+
+        private void Release(Run run)
+        {
+            // 仅取走 _current 的线程可以进入这里。此后其它回调不能再修改 run.Peers。
+            try { run.Listener?.Stop(); }
+            catch (Exception ex) { _logger.LogWarning(ex, "TCP listener close failed"); }
+            try { run.ConnectingClient?.Dispose(); }
+            catch (Exception ex) { _logger.LogWarning(ex, "TCP pending connection close failed"); }
+            foreach (var peer in run.Peers.Values)
+            {
+                try { peer.Dispose(); }
+                catch (Exception ex) { _logger.LogWarning(ex, "TCP peer close failed: {Endpoint}", peer.Endpoint); }
+            }
+            if (run.IsServer)
+            {
+                // 清理投递也可能晚于重启。只移除已不属于当前连接的端点。
+                DispatchClients(() =>
                 {
-                    lock (cb.Buffer)
+                    for (int i = ConnectedClients.Count - 1; i >= 0; i--)
                     {
-                        cb.Timer?.Dispose();
-                        cb.Timer = null;
+                        if (_current is not { IsServer: true } || !_current.Peers.ContainsKey(ConnectedClients[i]))
+                            ConnectedClients.RemoveAt(i);
                     }
-                }
-                FlushClientBuffer(endpoint);
+                });
             }
         }
 
-        private void OnClientTimerTick(object? state)
+        private bool IsCurrent(Run run)
+        {
+            lock (_gate) return _current == run;
+        }
+
+        private void Publish(Run? owner, ConnectionEventType type, string message, Exception? error = null, string? endpoint = null)
+        {
+            lock (_gate)
+            {
+                if (_current != owner) return;
+            }
+            StatusChanged?.Invoke(message);
+            ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(type, message, error, endpoint));
+        }
+
+        private void DispatchClients(Action change)
+        {
+            void Apply()
+            {
+                lock (_gate) change();
+            }
+            if (_dispatcher.CheckAccess()) Apply();
+            else _dispatcher.Post(Apply);
+        }
+
+        private Peer CreatePeer(Run run, TcpClient client)
+        {
+            var socket = client.Client;
+            var endpoint = socket.RemoteEndPoint?.ToString() ?? LocalizationRegistry.Get("ServiceStatus.Tcp_Unknown");
+            try
+            {
+                client.NoDelay = true;
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                if (OperatingSystem.IsWindows())
+                {
+                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 10);
+                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 3);
+                }
+            }
+            catch (SocketException ex)
+            {
+                _logger.LogWarning(ex, "Failed to configure TCP KeepAlive");
+            }
+            return new Peer(client, endpoint, new TerminalFrameBuffer(
+                bytes => OnFrame(run, client, endpoint, bytes),
+                ex => _logger.LogError(ex, "TCP frame timer failed: {Endpoint}", endpoint)));
+        }
+
+        private async Task AcceptClientsAsync(Run run, TcpListener listener)
         {
             try
             {
-                var (endpoint, gen) = ((string, int))state!;
-                if (!_clientBuffers.TryGetValue(endpoint, out var cb)) return;
-                lock (cb.Buffer)
+                while (IsCurrent(run))
                 {
-                    if (gen != cb.TimerGen) return;
-                    cb.Timer?.Dispose();
-                    cb.Timer = null;
+                    var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    Peer peer;
+                    try
+                    {
+                        peer = CreatePeer(run, client);
+                    }
+                    catch (Exception ex)
+                    {
+                        client.Dispose();
+                        _logger.LogWarning(ex, "TCP incoming connection closed during setup");
+                        continue;
+                    }
+                    bool accepted;
+                    lock (_gate) accepted = _current == run && run.Peers.TryAdd(peer.Endpoint, peer);
+                    if (!accepted)
+                    {
+                        peer.Dispose();
+                        continue;
+                    }
+                    await _dispatcher.InvokeAsync(() =>
+                    {
+                        lock (_gate)
+                        {
+                            if (_current != run || run.Peers.GetValueOrDefault(peer.Endpoint) != peer) return;
+                            if (!ConnectedClients.Contains(peer.Endpoint)) ConnectedClients.Add(peer.Endpoint);
+                        }
+                    }).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (_current != run || run.Peers.GetValueOrDefault(peer.Endpoint) != peer) continue;
+                    }
+                    Publish(run, ConnectionEventType.ClientConnected,
+                        LocalizationRegistry.Get("ServiceStatus.Tcp_ClientConnected", peer.Endpoint), endpoint: peer.Endpoint);
+                    _ = _operations.Track(ReceiveLoopAsync(run, peer));
                 }
-                FlushClientBuffer(endpoint);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "TCP client frame timer error: {Endpoint}",
-                    state is (string ep, _) ? ep : "?");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_ClientFrameTimerError", ex.Message));
+                lock (_gate)
+                {
+                    if (_current != run) return;
+                    _current = null;
+                }
+                Release(run);
+                _logger.LogError(ex, "TCP accept failed");
+                Publish(null, ConnectionEventType.Lost, LocalizationRegistry.Get("ServiceStatus.Tcp_AcceptError", ex.Message), ex);
             }
         }
 
-        private void FlushClientBuffer(string endpoint)
+        private async Task ReceiveLoopAsync(Run run, Peer peer)
         {
-            if (!_clientBuffers.TryGetValue(endpoint, out var cb)) return;
-            byte[] bytes;
-            lock (cb.Buffer)
+            var buffer = ArrayPool<byte>.Shared.Rent(4096);
+            try
             {
-                if (cb.Buffer.Count == 0) return;
-                bytes = [.. cb.Buffer];
-                cb.Buffer.Clear();
+                var stream = peer.Client.GetStream();
+                while (true)
+                {
+                    int count = await stream.ReadAsync(buffer.AsMemory(0, 4096)).ConfigureAwait(false);
+                    if (count == 0) break;
+                    peer.Frames.Append(buffer.AsSpan(0, count), _enableFrameBreak ? _frameBreakInterval : 0);
+                }
             }
+            catch (Exception ex)
+            {
+                if (IsCurrent(run) && ex is not ObjectDisposedException)
+                    _logger.LogDebug(ex, "TCP receive ended: {Endpoint}", peer.Endpoint);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                try
+                {
+                    peer.Frames.Flush();
+                    if (IsCurrent(run)) peer.PublishText([], DataReceived, flush: true);
+                }
+                catch (Exception ex) { _logger.LogWarning(ex, "TCP final frame callback failed"); }
+                RemovePeer(run, peer,
+                    run.IsServer ? ConnectionEventType.ClientDisconnected : ConnectionEventType.Lost,
+                    run.IsServer ? LocalizationRegistry.Get("ServiceStatus.Tcp_ClientDisconnectedEvt", peer.Endpoint)
+                        : LocalizationRegistry.Get("ServiceStatus.Tcp_Disconnected"));
+            }
+        }
 
+        private void RemovePeer(Run run, Peer peer, ConnectionEventType type, string message, Exception? error = null)
+        {
+            lock (_gate)
+            {
+                if (_current != run || run.Peers.GetValueOrDefault(peer.Endpoint) != peer) return;
+                run.Peers.Remove(peer.Endpoint);
+                if (!run.IsServer) _current = null;
+            }
+            peer.Dispose();
+            if (run.IsServer)
+            {
+                DispatchClients(() =>
+                {
+                    if (_current is not { IsServer: true } || !_current.Peers.ContainsKey(peer.Endpoint))
+                        ConnectedClients.Remove(peer.Endpoint);
+                });
+            }
+            Publish(run.IsServer ? run : null, type, message, error, peer.Endpoint);
+        }
+
+        private void OnFrame(Run run, TcpClient client, string endpoint, byte[] bytes)
+        {
+            Peer? peer;
+            lock (_gate)
+            {
+                if (_current != run || !run.Peers.TryGetValue(endpoint, out peer) || peer.Client != client) return;
+            }
             BytesReceived?.Invoke(bytes);
-            string text = Encoding.UTF8.GetString(bytes);
-            _logger.LogDebug("TCP received {ByteCount} bytes from {Endpoint}", bytes.Length, endpoint);
             StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Tcp_ClientReceived", endpoint, bytes.Length));
-            DataReceived?.Invoke($"[{endpoint}] {text}");
+            peer.PublishText(bytes, DataReceived);
         }
 
-        private void CleanupClientBuffer(string endpoint)
+        public Task StopAsync()
         {
-            if (_clientBuffers.TryRemove(endpoint, out var cb))
-            {
-                cb.Timer?.Dispose();
-                lock (cb.Buffer) { cb.Buffer.Clear(); }
-            }
-        }
-
-        private void CleanupAllClientBuffers()
-        {
-            foreach (var kvp in _clientBuffers)
-            {
-                kvp.Value.Timer?.Dispose();
-            }
-            _clientBuffers.Clear();
+            Stop();
+            return _operations.DrainAsync();
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            StopServer();
-            _logger.LogInformation("TcpServerService disposed");
+            Stop(dispose: true);
             GC.SuppressFinalize(this);
         }
     }

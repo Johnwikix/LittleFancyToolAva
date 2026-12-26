@@ -34,6 +34,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="FfmpegSmokeTest" />
     <InternalsVisibleTo Include="LicenseSmokeTest" />
+    <InternalsVisibleTo Include="DesktopSmokeTest" />
   </ItemGroup>
 
   <!-- Satori 运行时包（自包含托管发布用）：SDK 只在 PublishAot != true 时引用
@@ -48,24 +49,7 @@
     <PackageReference Include="PublishWithSatoriGC.Runtime.$(RuntimeIdentifier)" Version="[$(SatoriPackageVersion)]" PrivateAssets="all" IncludeAssets="build" />
   </ItemGroup>
 
-  <!-- FFmpeg GPL shared（兼容 9.0 绑定 ABI） 库（进程内经 FFmpeg.AutoGen 调用，随应用分发，用户无需下载）：
-       仅 avformat/avcodec/avutil/avfilter/swscale/swresample 六库，来源与 SHA-256 见 Libraries\FFmpeg\BUILD_INFO.md -->
-  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64' or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('windows')))">
-    <None Include="Libraries\FFmpeg\win-x64\*.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
-    <None Include="Libraries\FFmpeg\linux-x64\*.so.*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)" LinuxFileMode="755" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="Libraries\FFmpeg\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="Licenses\FFmpeg.txt" />
-  </ItemGroup>
-
-  <!-- 仓库不收录 FFmpeg shared 六库（单文件超过 GitHub 的 100 MB 限制）：缺失时明确
-       报错，避免产出装不上解码库的应用。获取方式见 Libraries\FFmpeg\BUILD_INFO.md。 -->
-  <Target Name="EnsureFFmpegSharedLibraries" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
-    <Error Condition="('$(RuntimeIdentifier)' == 'win-x64' or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('windows')))) and !Exists('$(MSBuildProjectDirectory)\Libraries\FFmpeg\win-x64\avcodec-63.dll')" Code="FT1001" Text="缺少 FFmpeg shared 库 Libraries\FFmpeg\win-x64\avcodec-63.dll。仓库不收录这些二进制，请先运行：pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform win（来源与 SHA-256 见 Libraries/FFmpeg/BUILD_INFO.md）" />
-    <Error Condition="'$(RuntimeIdentifier)' == 'linux-x64' and !Exists('$(MSBuildProjectDirectory)\Libraries\FFmpeg\linux-x64\libavcodec.so.63')" Code="FT1001" Text="缺少 FFmpeg shared 库 Libraries\FFmpeg\linux-x64\libavcodec.so.63。仓库不收录这些二进制，请先运行：pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform linux（来源与 SHA-256 见 Libraries/FFmpeg/BUILD_INFO.md）" />
-  </Target>
+  <Import Project="Libraries\FFmpeg\SharedLibraries.targets" />
   <ItemGroup Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0'">
     <None Include="$(NuGetPackageRoot)/microsoft.windows.ai.machinelearning/2.4.89/license.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="Licenses/WindowsML.txt" />
     <None Include="$(NuGetPackageRoot)/microsoft.windows.ai.machinelearning/2.4.89/ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="Licenses/WindowsML-ThirdPartyNotices.txt" />
@@ -73,7 +57,7 @@
 
   <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
     <PackagePrefix>fancy-tool</PackagePrefix>
-    <PackageVersion>1.0.0</PackageVersion>
+    <PackageVersion>$(VersionPrefix)</PackageVersion>
     <PackageMaintainer>FancyTool &lt;noreply@example.com&gt;</PackageMaintainer>
     <PackageDescription>A desktop utility toolbox built on Avalonia</PackageDescription>
     <DebSection>utils</DebSection>
@@ -117,9 +101,10 @@
                       SetTargetFramework="TargetFramework=$(TargetFramework)" />
   </ItemGroup>
 
+  <!-- 默认窗口图标在 SDK 内部使用独立的资源名。显式保留标题栏引用的路径，
+       避免把用户缓存的 Assets/Models、测试音频或设计源文件打入程序集。 -->
   <ItemGroup>
-    <AvaloniaResource Include="Assets\**" />
-    <AvaloniaResource Include="Resources\**" />
+    <AvaloniaResource Include="Assets\storeIcon.ico" />
   </ItemGroup>
 
   <ItemGroup>
@@ -148,7 +133,8 @@
     <PackageReference Include="z440.atl.core" Version="7.16.0" />
     <PackageReference Include="FFmpeg.AutoGen" Version="9.0.1.1" />
     <PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="2.4.89" Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0'" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <!-- 包的 build props 按 x64 额外复制 Windows DLL。Linux 只用 NuGet 的运行时和原生资产。 -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" ExcludeAssets="build" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageReference Include="System.Numerics.Tensors" Version="9.0.0" />
   </ItemGroup>
 
@@ -197,8 +183,14 @@
           Condition="'$(FancyToolMsixBuild)' == 'true' and '$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
       <_MsixCliPublishDir>$([System.IO.Path]::Combine('$(PublishDir)', 'cli'))</_MsixCliPublishDir>
+      <!-- 嵌套 dotnet 进程不会继承 MSBuild 全局属性。保持 GUI、CLI 和 Core 的中间产物在同一隔离根。 -->
+      <_MsixCliArtifacts Condition="'$(ArtifactsPath)' != ''">--artifacts-path &quot;$([System.IO.Path]::Combine('$(ArtifactsPath)', '.'))&quot;</_MsixCliArtifacts>
+      <!-- 复用当前 SDK 的宿主。VS 和 Exec 子进程的 PATH 可能不同，过长的 PATH 也会被 cmd 丢弃。 -->
+      <_MsixDotNetHost>$(DOTNET_HOST_PATH)</_MsixDotNetHost>
+      <_MsixDotNetHost Condition="'$(_MsixDotNetHost)' == ''">dotnet</_MsixDotNetHost>
     </PropertyGroup>
-    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\FancyTool.Cli\FancyTool.Cli.csproj&quot; -c $(Configuration) -f $(TargetFramework) -r win-x64 --self-contained true -p:PublishAot=false -p:FancyToolMsixBuild=true -o &quot;$(_MsixCliPublishDir)&quot;" />
+    <Exec StdOutEncoding="UTF-8" StdErrEncoding="UTF-8"
+          Command="&quot;$(_MsixDotNetHost)&quot; publish &quot;$(MSBuildProjectDirectory)\FancyTool.Cli\FancyTool.Cli.csproj&quot; -c &quot;$(Configuration)&quot; -f $(TargetFramework) -r win-x64 --self-contained true -p:PublishAot=false -p:FancyToolMsixBuild=true $(_MsixCliArtifacts) -o &quot;$(_MsixCliPublishDir)&quot;" />
     <ItemGroup>
       <!-- 先在临时项上完成通配（生成 RecursiveDir 等通配元数据），再投影进输出组；
            直接在输出组项里写 %(RecursiveDir) 会触发 MSB4120 自引用，元数据被既有项交叉污染。 -->

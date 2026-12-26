@@ -15,6 +15,41 @@ internal static class WindowsMlAccelerator
     private static bool IsVendorProvider(string name) => IsTensorRtProvider(name)
         || name is "MIGraphXExecutionProvider" or "OpenVINOExecutionProvider" or "VitisAIExecutionProvider" or "QNNExecutionProvider";
 #if WINDOWS
+    /// <summary>
+    /// TensorRT RTX 新版 EP 可能不提供 device_id。以默认显存分配器的实际编号为准，
+    /// 同时核对旧版选项。若编号缺失或冲突，仅关闭跨 API 共享显存，不猜测 GPU 0。
+    /// </summary>
+    internal static int? TensorRtDeviceId(OrtEpDevice candidate)
+    {
+        if (!IsTensorRtProvider(candidate.EpName) || candidate.HardwareDevice.Type != OrtHardwareDeviceType.GPU)
+            return null;
+        try
+        {
+            using var memory = candidate.GetMemoryInfo(OrtDeviceMemoryType.DEFAULT);
+            if (memory == null || memory.IsInvalid || memory.Id < 0) return null;
+            int ordinal = memory.Id;
+            if (candidate.EpOptions.Entries.TryGetValue("device_id", out var option)
+                && (!int.TryParse(option, out int configured) || ordinal != configured)) return null;
+            return ordinal;
+        }
+        catch (Exception ex) when (ex is OnnxRuntimeException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    internal static OrtMemoryInfo? TensorRtMemory(int ordinal, OrtDeviceMemoryType type)
+    {
+        foreach (var ep in OrtEnv.Instance().GetEpDevices())
+        {
+            if (TensorRtDeviceId(ep) != ordinal) continue;
+            var memory = ep.GetMemoryInfo(type);
+            if (memory != null && !memory.IsInvalid) return memory;
+            memory?.Dispose();
+        }
+        return null;
+    }
+
     private static readonly SemaphoreSlim CatalogGate = new(1, 1);
     private static readonly Lazy<Task> Registration = new(() => Task.Run(RegisterInstalledAsync));
 
@@ -81,14 +116,14 @@ internal static class WindowsMlAccelerator
                         providerOptions["nv_runtime_cache_path"] = cache;
                         providerOptions["enable_cuda_graph"] = useCudaGraph ? "1" : "0";
                     }
+                    int? tensorRtDeviceId = TensorRtDeviceId(candidate);
                     options.AppendExecutionProvider(env, [candidate], providerOptions);
                     var session = new InferenceSession(path, options);
                     device = new VideoSrDevice($"{kind} · Windows ML / {candidate.EpName.Replace("ExecutionProvider", "")}" +
                         (useFp16.HasValue ? useFp16.Value ? " · FP16" : " · FP32" : ""), true)
                     {
                         UsesTensorRt = IsTensorRtProvider(candidate.EpName), UsesCudaGraph = IsTensorRtProvider(candidate.EpName) && useCudaGraph,
-                        TensorRtDeviceId = IsTensorRtProvider(candidate.EpName)
-                            && candidate.EpOptions.Entries.TryGetValue("device_id", out var id) && int.TryParse(id, out int ordinal) ? ordinal : null
+                        TensorRtDeviceId = tensorRtDeviceId
                     };
                     return session;
                 }

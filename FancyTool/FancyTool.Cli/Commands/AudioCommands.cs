@@ -1,3 +1,4 @@
+using FancyToolAva.AudioEnhancement;
 using FancyToolAva.Models;
 using FancyToolAva.Services;
 using FancyToolAva.Utils;
@@ -15,10 +16,10 @@ internal static class AudioCommands
     private static async Task<int> ProbeAsync(CliContext ctx)
     {
         string input = ctx.Args.Require("--input", ctx.Zh ? "需要 -i/--input。" : "-i/--input is required.");
-        if (!File.Exists(input)) throw new FileNotFoundException(input);
+        if (!File.Exists(input)) throw new FileNotFoundException(null, input);
         var service = ctx.Get<IAudioConvertService>();
         AudioProbeInfo? probe = await service.ProbeAsync(input, ctx.CancellationToken).ConfigureAwait(false);
-        if (probe is null) throw new InvalidOperationException("No audio stream was found.");
+        if (probe is null) throw new InvalidOperationException(ctx.Zh ? "找不到音频流。" : "No audio stream was found.");
         if (ctx.Json)
         {
             ctx.WriteJson(new
@@ -40,24 +41,15 @@ internal static class AudioCommands
         return 0;
     }
 
-    private static async Task<int> ConvertAsync(CliContext ctx)
+    private static Task<int> ConvertAsync(CliContext ctx)
     {
-        IReadOnlyList<string> inputs = ctx.Args.GetAll("--input");
-        if (inputs.Count == 0) throw new CliUsageException(ctx.Zh ? "需要 -i/--input。" : "-i/--input is required.");
-        string? output = ctx.Args.Get("--out");
-        string? outDir = ctx.Args.Get("--out-dir");
-        if (output is null && outDir is null)
-            throw new CliUsageException(ctx.Zh ? "需要 -o/--out 或 --out-dir。" : "-o/--out or --out-dir is required.");
-        if (inputs.Count > 1 && outDir is null)
-            throw new CliUsageException(ctx.Zh ? "批量处理需要 --out-dir。" : "Batch processing requires --out-dir.");
-        if (inputs.Count > 1 && output is not null)
-            throw new CliUsageException(ctx.Zh ? "多个输入不能同时使用 -o/--out。" : "-o/--out cannot be used with multiple inputs.");
-
-        AudioConvertFormat format = ParseFormat(ctx, output);
+        var batch = new CliBatch(ctx, BatchInputFormats.Audio);
+        AudioConvertFormat format = ParseFormat(ctx, batch.Output);
         string extension = AudioConvertService.GetExtension(format);
         var options = new AudioConvertOptions
         {
             Format = format,
+            OverwriteOutput = batch.Overwrite,
             BitrateKbps = ctx.Args.GetInt("--bitrate", 320),
             BitDepth = ctx.Args.GetChoice("--bit-depth", "auto", "auto", "s16", "s24", "s32", "f32") switch
             {
@@ -70,61 +62,29 @@ internal static class AudioCommands
             SampleRateHz = ctx.Args.GetInt("--sample-rate", 0),
             EnableSpectralEnhancement = ctx.Args.GetBool("--enhance"),
             UpsamplingMultiplier = ctx.Args.GetInt("--upsample", 2),
-            UpsamplingBackendId = ctx.Args.Get("--upsampling-backend") ?? "managed-dsp",
+            UpsamplingBackendId = ctx.Args.Get("--upsampling-backend") ?? AudioUpsamplingBackendRegistry.DefaultBackendId,
             GainDb = ctx.Args.GetDouble("--gain-db", 0),
             CopyMetadata = !ctx.Args.GetBool("--no-metadata"),
         };
 
-        var service = ctx.Get<IAudioConvertService>();
-        var results = new List<object>();
-        int failed = 0;
-        foreach (string input in inputs)
+        if (options.GainDb is < -30 or > 30 || options.UpsamplingMultiplier is not (1 or 2 or 4) ||
+            options.SampleRateHz < 0 || options.BitrateKbps is < 16 or > 1000)
+            throw new CliUsageException(ctx.Zh
+                ? "音频增益须为 -30 到 30 dB，倍率为 1、2 或 4，采样率非负，码率为 16 到 1000 kbps。"
+                : "Use -30 to 30 dB gain, 1/2/4 upsampling, non-negative sample rate and 16 to 1000 kbps bitrate.");
+        if (options.EnableSpectralEnhancement && !AudioConvertService.IsLosslessOutput(format))
+            throw new CliUsageException(ctx.Zh ? "升频仅支持无损输出格式。" : "Upsampling requires lossless output.");
+        if (!options.EnableSpectralEnhancement && (ctx.Args.Has("--upsample") || ctx.Args.Has("--upsampling-backend")))
+            throw new CliUsageException(ctx.Zh ? "升频选项需要 --enhance。" : "Upsampling options require --enhance.");
+        if (options.EnableSpectralEnhancement)
         {
-            if (!File.Exists(input))
-            {
-                failed++;
-                ctx.Error((ctx.Zh ? "找不到文件: " : "File not found: ") + input);
-                continue;
-            }
-            string target;
-            if (output is not null)
-            {
-                target = output;
-                if (File.Exists(target) && !ctx.Args.GetBool("--force"))
-                {
-                    failed++;
-                    ctx.Error((ctx.Zh ? "输出文件已存在，使用 --force 覆盖: " : "Output exists; use --force to overwrite: ") + target);
-                    continue;
-                }
-            }
-            else
-            {
-                Directory.CreateDirectory(outDir!);
-                target = OutputPathPlanner.PlanUniquePath(outDir!, Path.GetFileNameWithoutExtension(input), extension, false,
-                    new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase));
-            }
-
-            try
-            {
-                var progress = ctx.Quiet ? null : new Progress<double>(p => ctx.Progress(p));
-                await service.ConvertAsync(input, target, options, progress, ctx.CancellationToken).ConfigureAwait(false);
-                ctx.ProgressDone();
-                results.Add(new { input, output = target, format = format.ToString(), success = true, error = (string?)null });
-                if (!ctx.Json) ctx.WriteResult(target);
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                failed++;
-                ctx.ProgressDone();
-                ctx.Error((ctx.Zh ? "转换失败: " : "Conversion failed: ") + input + " - " + ex.Message);
-                results.Add(new { input, output = target, format = format.ToString(), success = false, error = ex.Message });
-            }
+            try { ctx.Get<AudioUpsamplingBackendRegistry>().Get(options.UpsamplingBackendId); }
+            catch (NotSupportedException ex) { throw new CliUsageException(ex.Message); }
         }
-
-        if (ctx.Json && inputs.Count > 1) ctx.WriteJson(new { failed, results });
-        else if (ctx.Json && results.Count == 1) ctx.WriteJson(results[0]);
-        return failed == 0 ? 0 : 1;
+        var service = ctx.Get<IAudioConvertService>();
+        return batch.RunAsync(input => Path.ChangeExtension(input, extension),
+            (input, output, progress) => service.ConvertAsync(input, output, options, progress, ctx.CancellationToken),
+            format.ToString());
     }
 
     private static AudioConvertFormat ParseFormat(CliContext ctx, string? output)
@@ -144,7 +104,7 @@ internal static class AudioCommands
             "wma" => AudioConvertFormat.Wma,
             "ac3" => AudioConvertFormat.Ac3,
             "mp2" => AudioConvertFormat.Mp2,
-            _ => throw new CliUsageException($"Unsupported audio format: {format}"),
+            _ => throw new CliUsageException(ctx.Zh ? $"不支持的音频格式 {format}。" : $"Unsupported audio format {format}."),
         };
     }
 }

@@ -1,6 +1,5 @@
 using Avalonia.Controls;
 using Avalonia.Input;
-using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using FancyToolAva.ViewModels;
@@ -28,10 +27,15 @@ public partial class VideoTranscodeView : UserControl
         if (this.FindControl<Grid>("BodyGrid") is not { } body
             || this.FindControl<ScrollViewer>("SettingsPanel") is not { } settings
             || this.FindControl<Grid>("EditorPanel") is not { } editor) return;
-        bool narrow = e.NewSize.Width < 820;
-        body.ColumnDefinitions = new ColumnDefinitions(narrow ? "*" : "360,16,*");
-        body.RowDefinitions = new RowDefinitions(narrow ? "560,12,480" : "*");
-        body.Height = narrow ? 1052 : Math.Max(560, e.NewSize.Height);
+        // 常规窗口内预览和队列同时可见，左侧参数自行滚动。极窄窗口才把参数移到下方。
+        bool narrow = e.NewSize.Width < 710;
+        double editorHeight = Math.Max(336, e.NewSize.Height);
+        body.ColumnDefinitions = new ColumnDefinitions(narrow ? "*" : e.NewSize.Width < 780 ? "320,14,*" : "360,16,*");
+        body.RowDefinitions = narrow
+            ? [new RowDefinition(editorHeight, GridUnitType.Pixel), new RowDefinition(12, GridUnitType.Pixel), new RowDefinition(480, GridUnitType.Pixel)]
+            : new RowDefinitions("*");
+        body.Height = narrow ? editorHeight + 492 : editorHeight;
+        if (this.FindControl<TextBlock>("TrimHint") is { } hint) hint.IsVisible = editorHeight >= 520;
         Grid.SetColumn(settings, 0);
         Grid.SetRow(settings, narrow ? 2 : 0);
         Grid.SetColumn(editor, narrow ? 0 : 2);
@@ -168,62 +172,13 @@ public partial class VideoTranscodeView : UserControl
         e.DragEffects = CanAccept(e) ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
-    private async void OnDrop(object? sender, DragEventArgs e)
+    private void OnDrop(object? sender, DragEventArgs e)
     {
-        if (!CanAccept(e)) return;
-        if (DataContext is not VideoTranscodeViewModel vm) return;
-        if (vm.IsBusy) return;
-
-        var paths = ExtractPaths(e);
-        if (paths.Count > 0)
-            vm.AddDroppedPaths(paths);
+        if (DataContext is not VideoTranscodeViewModel { IsBusy: false } vm) return;
+        var paths = MediaDrop.LocalPaths(e);
+        if (paths.Count > 0) vm.AddDroppedPaths(paths);
     }
 
-    private bool CanAccept(DragEventArgs e)
-    {
-        if (DataContext is VideoTranscodeViewModel vm && vm.IsBusy) return false;
-        foreach (var item in e.DataTransfer.Items)
-        {
-            if (!item.Contains(DataFormat.File)) continue;
-            var storageItem = item.TryGetFile();
-            if (storageItem == null) continue;
-            var path = storageItem.Path.LocalPath;
-            if (Uri.TryCreate(storageItem.Path.ToString(), UriKind.Absolute, out var uri))
-            {
-                try { path = uri.LocalPath; } catch { path = storageItem.Path.ToString(); }
-            }
-            // Fallback to TryGetLocalPath via extension if available
-            try
-            {
-                var extPath = storageItem.TryGetLocalPath();
-                if (!string.IsNullOrEmpty(extPath)) path = extPath;
-            }
-            catch { }
-            if (!string.IsNullOrEmpty(path))
-            {
-                if (Directory.Exists(path)) return true;
-                if (File.Exists(path)) return true;
-            }
-        }
-        return false;
-    }
-
-    private static List<string> ExtractPaths(DragEventArgs e)
-    {
-        var paths = new List<string>();
-        foreach (var item in e.DataTransfer.Items)
-        {
-            var storageItem = item.TryGetFile();
-            if (storageItem == null) continue;
-            string? path = null;
-            try { path = storageItem.TryGetLocalPath(); } catch { }
-            if (string.IsNullOrEmpty(path))
-            {
-                try { path = new Uri(storageItem.Path.ToString()).LocalPath; } catch { path = storageItem.Path.ToString(); }
-            }
-            if (!string.IsNullOrEmpty(path))
-                paths.Add(path);
-        }
-        return paths;
-    }
+    private bool CanAccept(DragEventArgs e) =>
+        DataContext is VideoTranscodeViewModel { IsBusy: false } && MediaDrop.HasFiles(e);
 }

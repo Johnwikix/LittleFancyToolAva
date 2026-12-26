@@ -17,6 +17,10 @@ internal static partial class Program
         using var enhancement = new VideoSuperResolutionService(downloads, NullLogger<VideoSuperResolutionService>.Instance);
         var service = new VideoTranscodeService(NullLogger<VideoTranscodeService>.Instance, enhancement, interpolation);
         interpolation.DeviceChanged += device => Console.WriteLine($"    interpolation device: {device.Name}; fallback: {device.FallbackReason ?? "none"}");
+        // 首个测试直接创建 DirectML 会话，也应走生产校验，避免在全新隔离目录中使用不存在的图。
+        RunExtra("verify pinned RIFE Lite model", () =>
+            interpolation.EnsureModelAsync(VideoInterpolationModel.Rife425Lite).GetAwaiter().GetResult());
+        if (_failures != 0) return 1;
         RunExtra("DirectML fallback executes the complete RIFE graph on GPU", () => Task.Run(() =>
         {
             string path = Path.Combine(AppPaths.ModelsDirectory, "Interpolation", VideoInterpolationService.GetModel(VideoInterpolationModel.Rife425Lite).FileName);

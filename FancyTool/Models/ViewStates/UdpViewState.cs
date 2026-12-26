@@ -4,7 +4,7 @@ namespace FancyToolAva.Models.ViewStates;
 /// UDP 调试页面状态（v2）：保存多个会话、当前选中会话与页面级设置。
 /// 旧的 v1 扁平字段保留用于迁移，读到即转换为单会话。
 /// </summary>
-public class UdpViewState
+public sealed record UdpViewState
 {
     public int SchemaVersion { get; set; } = 2;
 
@@ -41,7 +41,7 @@ public class UdpViewState
     public int SendCount { get; set; } = 1;
 }
 
-public class UdpSessionViewState
+public sealed record UdpSessionViewState
 {
     public string Id { get; set; } = string.Empty;
     public int ModeIndex { get; set; }

@@ -9,42 +9,34 @@
              mc:Ignorable="d"
              x:Class="FancyToolAva.Views.AudioConvertView"
              x:DataType="vm:AudioConvertViewModel">
+    <UserControl.Resources>
+        <DataTemplate x:Key="MediaOptionTemplate" x:DataType="vm:MediaOption">
+            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+        </DataTemplate>
+    </UserControl.Resources>
     <Grid RowDefinitions="Auto,*,Auto" Margin="{StaticResource PageMargin}">
-        <controls:ToolPageHeader Grid.Row="0" Title="{lan:I18n AudioTranscode.Title}" Subtitle="{lan:I18n AudioTranscode.Subtitle}" />
-        <Grid Grid.Row="1" ColumnDefinitions="440,16,*" Margin="0,16,0,0">
-            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
-                <Border Classes="ToolCard">
-                    <StackPanel Classes="ToolCardContent" Spacing="14">
-                        <!-- Output Folder -->
-                        <StackPanel Classes="FormRow">
-                            <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_OutputDir}" />
-                            <Grid ColumnDefinitions="*,8,Auto,8,Auto">
-                                <TextBox Grid.Column="0" Text="{Binding OutputFolder, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" PlaceholderText="{lan:I18n VideoTranscode.Placeholder_OutputDir}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_OutputDirEmpty}" />
-                                <Button Grid.Column="2" Command="{Binding PickOutputFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
-                                <Button Grid.Column="4" Command="{Binding OpenOutputFolderCommand}" Content="{lan:I18n FileEnc.Button_Open}" />
-                            </Grid>
-                            <TextBlock Text="{lan:I18n VideoTranscode.Hint_OutputDirEmpty}" FontSize="11" Opacity="0.6" Margin="0,4,0,0" IsVisible="{Binding IsOutputFolderEmpty}" />
-                        </StackPanel>
-
-                        <Grid ColumnDefinitions="*,8,Auto,8,Auto" Margin="0,4,0,0">
-                            <Button Grid.Column="0" Command="{Binding StartConvertCommand}" Classes="Primary" HorizontalAlignment="Stretch" Content="{lan:I18n AudioTranscode.Button_Start}" />
-                            <Button Grid.Column="2" Command="{Binding TogglePauseCommand}" IsVisible="{Binding IsBusy}" Content="{Binding PauseResumeLabel}" />
-                            <Button Grid.Column="4" Command="{Binding StopConvertCommand}" IsVisible="{Binding IsBusy}" Content="{lan:I18n Common.Button_Stop}" />
-                        </Grid>
-                        <StackPanel IsVisible="{Binding IsBusy}" Spacing="4">
-                            <ProgressBar Value="{Binding ConversionProgress}" Minimum="0" Maximum="1" Height="8" />
-                            <TextBlock Text="{Binding BatchProgressText}" FontSize="12" Opacity="0.8" />
-                        </StackPanel>
-
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+            <controls:ToolPageHeader Title="{lan:I18n AudioTranscode.Title}" Subtitle="{lan:I18n AudioTranscode.Subtitle}" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
+                <Button Command="{Binding AddFilesCommand}" Content="{lan:I18n FileEnc.Button_AddFiles}" />
+                <Button Command="{Binding AddFolderCommand}" Content="{lan:I18n FileEnc.Button_AddFolder}" />
+                <Button Command="{Binding ClearListCommand}" Content="{lan:I18n FileEnc.Button_Clear}" />
+            </StackPanel>
+        </Grid>
+        <Grid Grid.Row="1" ColumnDefinitions="45*,16,55*" Margin="0,16,0,0">
+            <Border Classes="ToolCard" Padding="0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Classes="ToolCardContent" Spacing="14" Margin="{StaticResource CardPadding}">
+                        <TextBlock Text="{Binding FfmpegStatusText}" IsVisible="{Binding !IsFfmpegAvailable}" TextWrapping="Wrap" />
                         <!-- 输出格式 -->
-                        <StackPanel Classes="FormRow">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n AudioTranscode.Label_Format}" />
                             <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding FormatLabels}" SelectedItem="{Binding SelectedFormat, Mode=TwoWay}" />
                             <TextBlock Text="{lan:I18n AudioTranscode.Hint_Format}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                         </StackPanel>
 
                         <!-- 码率（有损格式） -->
-                        <StackPanel Classes="FormRow" IsVisible="{Binding !IsLosslessFormat}">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}" IsVisible="{Binding !IsLosslessFormat}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_AudioBitrate}" />
                             <Grid ColumnDefinitions="*,Auto">
                                 <Slider Grid.Column="0" Minimum="16" Maximum="1000" Value="{Binding BitrateKbps}" />
@@ -53,21 +45,23 @@
                         </StackPanel>
 
                         <!-- 位深（无损 PCM） -->
-                        <StackPanel Classes="FormRow" IsVisible="{Binding IsBitDepthRelevant}">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}" IsVisible="{Binding IsBitDepthRelevant}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n AudioTranscode.Label_BitDepth}" />
-                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding BitDepthLabels}" SelectedItem="{Binding SelectedBitDepth, Mode=TwoWay}" />
+                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding BitDepthOptions}" SelectedIndex="{Binding BitDepthIndex, Mode=TwoWay}"
+                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="AudioConvertBitDepth" />
                             <TextBlock Text="{lan:I18n AudioTranscode.Hint_BitDepth}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                         </StackPanel>
 
                         <!-- 采样率 -->
-                        <StackPanel Classes="FormRow">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n AudioTranscode.Label_SampleRate}" />
-                            <ComboBox HorizontalAlignment="Stretch" IsEnabled="{Binding !IsUpsamplingActive}" ItemsSource="{Binding SampleRateLabels}" SelectedItem="{Binding SelectedSampleRate, Mode=TwoWay}" />
+                            <ComboBox HorizontalAlignment="Stretch" IsEnabled="{Binding !IsUpsamplingActive}" ItemsSource="{Binding SampleRateOptions}" SelectedIndex="{Binding SampleRateIndex, Mode=TwoWay}"
+                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="AudioConvertSampleRate" />
                             <TextBlock Text="{lan:I18n AudioTranscode.Hint_SampleRate}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                         </StackPanel>
 
                         <!-- 增益 -->
-                        <StackPanel Classes="FormRow">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_AudioGain}" />
                             <Grid ColumnDefinitions="*,Auto">
                                 <Slider Grid.Column="0" Minimum="-30" Maximum="30" Value="{Binding GainDb}" />
@@ -76,7 +70,7 @@
                             <TextBlock Text="{lan:I18n VideoTranscode.Hint_AudioGain}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                         </StackPanel>
 
-                        <StackPanel Classes="FormRow">
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsBusy}">
                             <CheckBox IsEnabled="{Binding IsLosslessFormat}" IsChecked="{Binding EnableSpectralEnhancement, Mode=TwoWay}"
                                       Content="{lan:I18n AudioTranscode.Option_SpectralEnhancement}" />
                             <TextBlock Text="{lan:I18n AudioTranscode.Label_UpsamplingMultiplier}" Classes="FieldLabel" />
@@ -89,31 +83,29 @@
                         </StackPanel>
 
                         <!-- 元数据 -->
-                        <CheckBox IsChecked="{Binding CopyMetadata}" Content="{lan:I18n AudioTranscode.Option_CopyMetadata}" ToolTip.Tip="{lan:I18n AudioTranscode.Hint_CopyMetadata}" />
+                        <CheckBox IsEnabled="{Binding !IsBusy}" IsChecked="{Binding CopyMetadata}" ToolTip.Tip="{lan:I18n AudioTranscode.Hint_CopyMetadata}">
+                            <TextBlock Text="{lan:I18n AudioTranscode.Option_CopyMetadata}" TextWrapping="Wrap" />
+                        </CheckBox>
                     </StackPanel>
-                </Border>
-            </ScrollViewer>
+                </ScrollViewer>
+            </Border>
 
             <Border Grid.Column="2" Classes="ToolCard" Padding="0"
                     DragDrop.AllowDrop="True"
                     DragDrop.DragEnter="OnDragEnter"
                     DragDrop.DragOver="OnDragOver"
                     DragDrop.Drop="OnDrop">
-                <Grid RowDefinitions="Auto,Auto,*">
-                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,4">
-                        <TextBlock Grid.Column="0" Classes="SectionHeader" Text="{Binding StatusText, FallbackValue='File List'}" VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                            <Button Command="{Binding AddFilesCommand}" Content="{lan:I18n FileEnc.Button_AddFiles}" />
-                            <Button Command="{Binding AddFolderCommand}" Content="{lan:I18n FileEnc.Button_AddFolder}" />
-                            <Button Command="{Binding ClearListCommand}" Content="{lan:I18n FileEnc.Button_Clear}" />
-                        </StackPanel>
+                <Grid RowDefinitions="Auto,*">
+                    <Grid ColumnDefinitions="*,Auto,Auto" Margin="12,6,12,4">
+                        <TextBlock Classes="SectionHeader" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <CheckBox Grid.Column="1" IsEnabled="{Binding !IsBusy}" IsChecked="{Binding IncludeAllInFolderScan, Mode=TwoWay}"
+                                  ToolTip.Tip="{lan:I18n VideoTranscode.CheckBox_IncludeAllInFolder}" FontSize="12"
+                                  Content="{lan:I18n VideoTranscode.CheckBox_AllFilesShort}" />
                     </Grid>
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="16,0,16,4" HorizontalAlignment="Right">
-                        <CheckBox IsChecked="{Binding IncludeAllInFolderScan, Mode=TwoWay}"
-                                  VerticalAlignment="Center"
-                                  Content="{lan:I18n VideoTranscode.CheckBox_IncludeAllInFolder}" />
-                    </StackPanel>
-                    <ListBox Grid.Row="2" ItemsSource="{Binding FileItems}" SelectedItem="{Binding SelectedFileItem}" BorderThickness="0" Margin="8,0,8,8">
+                    <TextBlock Grid.Row="1" Text="{lan:I18n AudioTranscode.Hint_DropFiles}" IsVisible="{Binding IsQueueEmpty}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.7" TextWrapping="Wrap" />
+                    <ListBox Grid.Row="1" ItemsSource="{Binding FileItems}" SelectedItem="{Binding SelectedFileItem, Mode=TwoWay}"
+                             Background="Transparent" BorderThickness="0" Margin="6,0,6,6" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemsPanel>
                             <ItemsPanelTemplate>
                                 <VirtualizingStackPanel />
@@ -121,17 +113,20 @@
                         </ListBox.ItemsPanel>
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="models:AudioFileItem">
-                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="4,2">
-                                    <SelectableTextBlock Grid.Column="0" Text="AUD" Margin="0,0,8,0" VerticalAlignment="Center" FontSize="10" Opacity="0.6" />
-                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                        <SelectableTextBlock Text="{Binding FileName}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
-                                        <SelectableTextBlock Text="{Binding ProbeDisplay}" FontSize="11" Opacity="0.7" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="8,0">
-                                        <SelectableTextBlock Text="{Binding StatusDisplay}" FontSize="11" />
-                                        <SelectableTextBlock Text="{Binding ProgressDisplay}" FontSize="11" Opacity="0.8" />
-                                    </StackPanel>
-                                    <Button Grid.Column="3" Command="{Binding RemoveCommand}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n FileEnc.Tooltip_Remove}" Content="🗑️" />
+                                <Grid ColumnDefinitions="*,Auto,Auto,Auto" Margin="2,1">
+                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" VerticalAlignment="Center" Margin="0,0,6,0">
+                                        <SelectableTextBlock Text="{Binding FileName}" ToolTip.Tip="{Binding FilePath}" TextTrimming="CharacterEllipsis" FontWeight="Medium" />
+                                        <SelectableTextBlock Grid.Row="1" Text="{Binding ProbeDisplay}" ToolTip.Tip="{Binding ProbeDisplay}" TextTrimming="CharacterEllipsis" FontSize="11" Opacity="0.75" />
+                                        <SelectableTextBlock Grid.Column="1" Text="{Binding StatusDisplay}" TextTrimming="CharacterEllipsis"
+                                                             VerticalAlignment="Center" FontSize="12" MaxWidth="116" Margin="6,0,0,0" HorizontalAlignment="Right">
+                                            <ToolTip.Tip>
+                                                <TextBlock Text="{Binding StatusDisplay}" TextWrapping="Wrap" MaxWidth="420" />
+                                            </ToolTip.Tip>
+                                        </SelectableTextBlock>
+                                        <SelectableTextBlock Grid.Column="1" Grid.Row="1" Text="{Binding ProgressDisplay}" ToolTip.Tip="{Binding ProgressDisplay}"
+                                                             TextTrimming="CharacterEllipsis" FontSize="11" MaxWidth="142" Margin="6,0,0,0" HorizontalAlignment="Right" Opacity="0.8" />
+                                    </Grid>
+                                    <Button Grid.Column="3" Command="{Binding RemoveCommand}" IsEnabled="{Binding !$parent[UserControl].((vm:AudioConvertViewModel)DataContext).IsBusy}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n FileEnc.Tooltip_Remove}" Content="🗑️" />
                                 </Grid>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
@@ -139,5 +134,26 @@
                 </Grid>
             </Border>
         </Grid>
+        <Border Grid.Row="2" Classes="ToolCard" Padding="12" Margin="0,12,0,0">
+            <Grid x:Name="FooterGrid" RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,12,Auto">
+                <Grid ColumnDefinitions="Auto,8,*,8,Auto,8,Auto">
+                    <TextBlock Text="{lan:I18n VideoTranscode.Label_OutputDir}" VerticalAlignment="Center" FontSize="12" />
+                    <TextBox Grid.Column="2" IsEnabled="{Binding !IsBusy}" Text="{Binding OutputFolder, Mode=TwoWay}" PlaceholderText="{lan:I18n VideoTranscode.Placeholder_OutputDir}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_OutputDirEmpty}" />
+                    <Button Grid.Column="4" Command="{Binding PickOutputFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
+                    <Button Grid.Column="6" Command="{Binding OpenOutputFolderCommand}" Content="{lan:I18n FileEnc.Button_Open}" />
+                </Grid>
+                <StackPanel x:Name="ActionPanel" Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                    <Button Command="{Binding StartConvertCommand}" IsVisible="{Binding !IsBusy}" Classes="Primary" Content="{lan:I18n AudioTranscode.Button_Start}" />
+                    <Button Command="{Binding TogglePauseCommand}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_PauseQueue}" IsVisible="{Binding ShowPauseButton}" Content="{Binding PauseResumeLabel}" />
+                    <Button Command="{Binding StopConvertCommand}" Classes="Primary" IsVisible="{Binding IsBusy}" Content="{lan:I18n Common.Button_Stop}" />
+                </StackPanel>
+                <TextBlock Grid.Row="2" Grid.ColumnSpan="3" IsVisible="{Binding IsOutputFolderEmpty}"
+                           Text="{lan:I18n VideoTranscode.Hint_OutputDefault}" TextWrapping="Wrap" FontSize="11" Opacity="0.75" Margin="0,6,0,0" />
+                <Grid x:Name="FooterProgress" Grid.Row="1" Grid.ColumnSpan="3" RowDefinitions="Auto,Auto" ColumnDefinitions="*,12,Auto" IsVisible="{Binding IsBusy}" Margin="0,8,0,0">
+                    <ProgressBar Value="{Binding ConversionProgress}" Minimum="0" Maximum="1" Height="5" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="{Binding BatchProgressText}" FontSize="11" Opacity="0.8" />
+                </Grid>
+            </Grid>
+        </Border>
     </Grid>
 </UserControl>

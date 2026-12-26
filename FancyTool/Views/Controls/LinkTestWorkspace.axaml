@@ -1,0 +1,81 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:FancyToolAva.Views.Controls"
+             xmlns:vm="using:FancyToolAva.ViewModels"
+             xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
+             x:Class="FancyToolAva.Views.Controls.LinkTestWorkspace"
+             x:DataType="vm:LinkTestPresenter">
+    <Grid RowDefinitions="3*,2*" RowSpacing="{StaticResource StackSpacing}">
+        <Border Classes="ToolCard">
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Spacing="{StaticResource StackSpacing}">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="{StaticResource CardSpacing}">
+                        <TextBlock Classes="SectionHeader" Margin="0" Text="{lan:I18n LinkTest.Group_Stats}" />
+                        <TextBlock Grid.Column="1" VerticalAlignment="Center" TextAlignment="Right"
+                                   TextWrapping="Wrap" Text="{Binding StatusText}" />
+                    </Grid>
+                    <StackPanel Spacing="2">
+                        <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_CurrentSpeed}" />
+                        <TextBlock Text="{Binding CurrentSpeedText}" FontSize="{StaticResource PageTitleFontSize}"
+                                   FontWeight="SemiBold" FontFamily="{StaticResource MonoFontFamily}" />
+                    </StackPanel>
+                    <Grid ColumnDefinitions="*,*,1.5*" ColumnSpacing="{StaticResource StackSpacing}">
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_AvgSpeed}" />
+                            <TextBlock Text="{Binding AvgSpeedText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_TotalData}" />
+                            <TextBlock Text="{Binding TotalDataText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_Elapsed}" />
+                            <TextBlock Text="{Binding ElapsedText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                    </Grid>
+                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" IsVisible="{Binding IsSender}"
+                                 AutomationProperties.Name="{lan:I18n LinkTest.Label_Elapsed}" />
+                    <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="{StaticResource StackSpacing}"
+                          IsVisible="{Binding HasLossStats}">
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_PacketsSent}" />
+                            <TextBlock Text="{Binding SentPacketsText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_PacketsReceived}" />
+                            <TextBlock Text="{Binding ReceivedPacketsText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_PacketsLost}" />
+                            <TextBlock Text="{Binding LostPacketsText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="3" Spacing="2">
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_LossRate}" />
+                            <TextBlock Text="{Binding LossRateText}" TextWrapping="Wrap" FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="{StaticResource MonoFontSize}" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+        <Border Grid.Row="1" Classes="ToolCard">
+            <Grid RowDefinitions="Auto,*" RowSpacing="{StaticResource StackSpacing}">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="SectionHeader" Margin="0" VerticalAlignment="Center"
+                               Text="{lan:I18n LinkTest.Group_Results}" />
+                    <Button Grid.Column="1" Classes="Quiet" Command="{Binding ClearResultsCommand}"
+                            Content="{lan:I18n Common.Button_Clear}" />
+                </Grid>
+                <TextBox Grid.Row="1" Classes="TerminalBoxReadOnly" TextWrapping="Wrap"
+                         AutomationProperties.Name="{lan:I18n LinkTest.Group_Results}"
+                         Text="{Binding ResultLog, Mode=OneWay}" />
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

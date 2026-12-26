@@ -2,8 +2,8 @@ using System.Globalization;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Lang.Avalonia;
 using FancyToolAva.Services;
+using Lang.Avalonia;
 
 namespace FancyToolAva.ViewModels
 {
@@ -12,12 +12,15 @@ namespace FancyToolAva.ViewModels
     /// <see cref="UdpLinkTestService"/> 的后台事件，统一切换到 UI 线程后更新绑定属性。
     /// 供 TCP / UDP 两个调试页面以「链路测试」独立模式复用，本身不持有 Socket。
     /// </summary>
-    public partial class LinkTestPresenter : ObservableObject
+    public partial class LinkTestPresenter : ObservableObject, IDisposable
     {
         private readonly List<string> _resultLines = [];
         private const int MaxResultLines = 30;
         private int _durationSec = 10;
         private bool _failedThisRun;
+        private readonly ILinkTestService _service;
+        private int _generation;
+        private bool _disposed;
 
         public IRelayCommand ClearResultsCommand { get; }
 
@@ -97,11 +100,22 @@ namespace FancyToolAva.ViewModels
             private set => SetProperty(ref field, value);
         } = "—";
 
-        public string StatusText
+        private string _statusKey = "Common.Status_Ready";
+        private string? _statusError;
+
+        public string StatusText => _statusError is null
+            ? LocalizationRegistry.Get(_statusKey)
+            : LocalizationRegistry.Get(_statusKey, _statusError);
+
+        // 历史记录保留测试当时的原文。当前状态在切换语言后必须立即刷新。
+        private void SetStatus(string key, string? error = null)
         {
-            get;
-            private set => SetProperty(ref field, value);
-        } = "";
+            _statusKey = key;
+            _statusError = error;
+            OnPropertyChanged(nameof(StatusText));
+        }
+
+        private void OnCultureChanged(object? sender, EventArgs e) => OnPropertyChanged(nameof(StatusText));
 
         /// <summary>历史测试结果（每次一行，最多保留 30 条）。</summary>
         public string ResultLog
@@ -110,34 +124,29 @@ namespace FancyToolAva.ViewModels
             private set => SetProperty(ref field, value);
         } = string.Empty;
 
-        public LinkTestPresenter(TcpLinkTestService service)
+        public LinkTestPresenter(ILinkTestService service)
         {
-            ClearResultsCommand = new RelayCommand(ClearResults);
+            ClearResultsCommand = new RelayCommand(ClearResults, () => _resultLines.Count != 0);
+            I18nManager.Instance.CultureChanged += OnCultureChanged;
             service.PhaseChanged += OnPhaseChanged;
             service.SnapshotUpdated += OnSnapshotUpdated;
             service.Completed += OnCompleted;
             service.Failed += OnFailed;
-        }
-
-        public LinkTestPresenter(UdpLinkTestService service)
-        {
-            ClearResultsCommand = new RelayCommand(ClearResults);
-            service.PhaseChanged += OnPhaseChanged;
-            service.SnapshotUpdated += OnSnapshotUpdated;
-            service.Completed += OnCompleted;
-            service.Failed += OnFailed;
+            _service = service;
         }
 
         /// <summary>调用方捕获到启动异常（如端口绑定失败）时复位状态。</summary>
         public void Fail(string message)
         {
             IsRunning = false;
-            StatusText = LocalizationRegistry.Get("LinkTest.Status_Error", message);
+            _failedThisRun = true;
+            SetStatus("LinkTest.Status_Error", message);
         }
 
         /// <summary>开始一次测试：重置显示并记录模式。</summary>
         public void Begin(bool isSender, int durationSec, bool hasLossStats)
         {
+            Interlocked.Increment(ref _generation);
             IsSender = isSender;
             HasLossStats = hasLossStats;
             _durationSec = Math.Max(1, durationSec);
@@ -152,7 +161,7 @@ namespace FancyToolAva.ViewModels
             ReceivedPacketsText = isSender ? "—" : "0";
             LostPacketsText = "—";
             LossRateText = "—";
-            StatusText = LocalizationRegistry.Get(isSender
+            SetStatus(isSender
                 ? "LinkTest.Status_SenderReady"
                 : "LinkTest.Status_ReceiverReady");
         }
@@ -162,14 +171,14 @@ namespace FancyToolAva.ViewModels
             Post(() =>
             {
                 if (!IsRunning) return;
-                StatusText = phase switch
+                SetStatus(phase switch
                 {
-                    LinkTestPhase.WaitingPeer => LocalizationRegistry.Get("LinkTest.Status_WaitPeer"),
-                    LinkTestPhase.Connecting => LocalizationRegistry.Get("LinkTest.Status_Connecting"),
-                    LinkTestPhase.Transferring => LocalizationRegistry.Get(IsSender ? "LinkTest.Status_Sending" : "LinkTest.Status_Receiving"),
-                    LinkTestPhase.Finishing => LocalizationRegistry.Get("LinkTest.Status_Finishing"),
-                    _ => StatusText,
-                };
+                    LinkTestPhase.WaitingPeer => "LinkTest.Status_WaitPeer",
+                    LinkTestPhase.Connecting => "LinkTest.Status_Connecting",
+                    LinkTestPhase.Transferring => IsSender ? "LinkTest.Status_Sending" : "LinkTest.Status_Receiving",
+                    LinkTestPhase.Finishing => "LinkTest.Status_Finishing",
+                    _ => _statusKey,
+                });
             });
         }
 
@@ -207,7 +216,7 @@ namespace FancyToolAva.ViewModels
                     // 且保留 Failed 已给出的错误/提示状态。
                     if (!_failedThisRun)
                     {
-                        StatusText = LocalizationRegistry.Get("LinkTest.Status_Aborted");
+                        SetStatus("LinkTest.Status_Aborted");
                     }
                     return;
                 }
@@ -248,14 +257,15 @@ namespace FancyToolAva.ViewModels
                         }
                         else
                         {
-                            SentPacketsText = FormatCount(summary.TotalPackets + Math.Max(0, summary.LostPackets));
+                            SentPacketsText = "—";
                         }
                     }
                 }
 
-                StatusText = LocalizationRegistry.Get(summary.Completed
-                    ? "LinkTest.Status_Done"
-                    : "LinkTest.Status_Aborted");
+                if (!_failedThisRun)
+                    SetStatus(summary.Completed
+                        ? "LinkTest.Status_Done"
+                        : "LinkTest.Status_Aborted");
                 AppendResultLine(summary);
             });
         }
@@ -266,7 +276,7 @@ namespace FancyToolAva.ViewModels
             {
                 IsRunning = false;
                 _failedThisRun = true;
-                StatusText = LocalizationRegistry.Get("LinkTest.Status_Error", message);
+                SetStatus("LinkTest.Status_Error", message);
             });
         }
 
@@ -327,25 +337,44 @@ namespace FancyToolAva.ViewModels
                 _resultLines.RemoveAt(0);
             }
             ResultLog = string.Join(Environment.NewLine, _resultLines);
+            if (_resultLines.Count == 1) ClearResultsCommand.NotifyCanExecuteChanged();
         }
 
         private void ClearResults()
         {
             _resultLines.Clear();
             ResultLog = string.Empty;
+            ClearResultsCommand.NotifyCanExecuteChanged();
         }
 
         /// <summary>后台事件统一切换到 UI 线程；退出阶段 Dispatcher 已停时安静忽略。</summary>
-        private static void Post(Action action)
+        private void Post(Action action)
         {
             try
             {
-                Dispatcher.UIThread.Post(action);
+                int generation = Volatile.Read(ref _generation);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_disposed && generation == _generation) action();
+                });
             }
             catch (InvalidOperationException)
             {
                 // 应用关闭阶段无法投递：丢弃本次 UI 更新
             }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            IsRunning = false;
+            I18nManager.Instance.CultureChanged -= OnCultureChanged;
+            _service.PhaseChanged -= OnPhaseChanged;
+            _service.SnapshotUpdated -= OnSnapshotUpdated;
+            _service.Completed -= OnCompleted;
+            _service.Failed -= OnFailed;
+            GC.SuppressFinalize(this);
         }
 
         // ============ 格式化（数字与单位不属于界面文案，不做本地化） ============
@@ -373,6 +402,6 @@ namespace FancyToolAva.ViewModels
         public static string FormatLossRate(double rate) =>
             rate < 0 ? "—" : string.Create(CultureInfo.CurrentCulture, $"{rate * 100:0.###}%");
 
-        public static string FormatClock(TimeSpan t) => t.ToString(@"hh\:mm\:ss");
+        public static string FormatClock(TimeSpan t) => $"{(long)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}";
     }
 }

@@ -1,3 +1,4 @@
+using System.Net;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -38,7 +39,7 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value))
+                if (value is 0 or 1 && SetProperty(ref field, value))
                 {
                     OnFunctionIndexChanged(value);
                 }
@@ -49,7 +50,10 @@ namespace FancyToolAva.ViewModels
         public int LinkRoleIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if (value is 0 or 1 && !LinkTest.IsRunning) SetProperty(ref field, value);
+            }
         }
 
         /// <summary>链路测试时长（秒）。</summary>
@@ -126,12 +130,12 @@ namespace FancyToolAva.ViewModels
         {
             if (state is not UdpViewState saved) return;
 
-            LinkRoleIndex = saved.LinkRoleIndex;
-            LinkDurationSec = saved.LinkDurationSec;
-            LinkPacketSize = saved.LinkPacketSize;
-            LinkRateMbps = saved.LinkRateMbps;
+            LinkRoleIndex = saved.LinkRoleIndex == 1 ? 1 : 0;
+            LinkDurationSec = Math.Clamp(saved.LinkDurationSec, 1, 600);
+            LinkPacketSize = Math.Clamp(saved.LinkPacketSize, LinkTestUdpProtocol.MinPacketSize, LinkTestUdpProtocol.MaxPacketSize);
+            LinkRateMbps = Math.Clamp(saved.LinkRateMbps, 0, 10000);
 
-            var items = saved.Sessions;
+            var items = saved.Sessions?.Where(static item => item is not null).ToList() ?? [];
             if (items.Count == 0)
             {
                 // 旧版扁平存档：转成单会话。
@@ -163,11 +167,11 @@ namespace FancyToolAva.ViewModels
             LinkRemotePort = OrSaved(saved.LinkRemotePort, items[0].RemotePort);
 
             ReplaceSessions(items, saved.SelectedSessionId);
-            FunctionIndex = saved.FunctionIndex;
+            FunctionIndex = saved.FunctionIndex == 1 ? 1 : 0;
         }
 
         private static string OrSaved(string saved, string fallback)
-            => string.IsNullOrWhiteSpace(saved) ? fallback : saved;
+            => string.IsNullOrWhiteSpace(saved) ? fallback ?? string.Empty : saved;
 
         protected override void InitializeDefaultSession()
         {
@@ -208,7 +212,6 @@ namespace FancyToolAva.ViewModels
             {
                 RemoveSession(session);
             }
-            Sessions.Clear();
 
             UdpSessionViewModel? selected = null;
             foreach (var item in items)
@@ -262,16 +265,14 @@ namespace FancyToolAva.ViewModels
         private void OnFunctionIndexChanged(int value)
         {
             // 切到链路测试不再停止任何会话；切回通信调试时停止在途测试。
-            if (value != 1)
-            {
-                _ = _linkTestService.StopAsync();
-            }
+            if (!IsStopping && value != 1 && LinkTest.IsRunning && StopLinkTestCommand.CanExecute(null))
+                StopLinkTestCommand.Execute(null);
         }
 
         [RelayCommand]
         private async Task StartLinkTest()
         {
-            if (LinkTest.IsRunning) return;
+            if (IsStopping || LinkTest.IsRunning || _linkTestService.IsRunning) return;
             bool isSender = LinkRoleIndex == 1;
 
             // 发送端校验目标地址端口，接收端校验本地绑定端口
@@ -282,7 +283,12 @@ namespace FancyToolAva.ViewModels
                     isSender ? "Udp.Msg_InvalidRemotePort" : "Udp.Msg_InvalidLocalPort"));
                 return;
             }
-            if (LinkPacketSize < LinkTestUdpProtocol.MinPacketSize || LinkPacketSize > LinkTestUdpProtocol.MaxPacketSize)
+            if (!IPAddress.TryParse(isSender ? LinkRemoteAddress : LinkLocalAddress, out _))
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get("Session.Msg_InvalidAddress"));
+                return;
+            }
+            if (isSender && (LinkPacketSize < LinkTestUdpProtocol.MinPacketSize || LinkPacketSize > LinkTestUdpProtocol.MaxPacketSize))
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get(
                     "LinkTest.Msg_InvalidPacketSize",
@@ -319,6 +325,7 @@ namespace FancyToolAva.ViewModels
             }
             catch (Exception ex)
             {
+                if (IsStopping) return;
                 var failMsg = LocalizationRegistry.Get("LinkTest.Msg_StartFail", ex.Message);
                 LinkTest.Fail(failMsg);
                 _notificationService.ShowError(failMsg);
@@ -327,7 +334,7 @@ namespace FancyToolAva.ViewModels
 
         private int StopAllSessions()
         {
-            var running = Sessions.Where(s => s.IsActive || s.ConnectionStatus == ConnectionStatus.Connecting).ToArray();
+            var running = Sessions.Where(s => s.IsStartingOrActive).ToArray();
             foreach (var session in running)
             {
                 session.StopCommand.Execute(null);
@@ -338,7 +345,26 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private async Task StopLinkTest()
         {
+            try
+            {
+                await _linkTestService.StopAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsStopping) LinkTest.Fail(ex.Message);
+            }
+        }
+
+        protected override async Task StopPageOperationsAsync()
+        {
+            LinkTest.Dispose();
             await _linkTestService.StopAsync();
+        }
+
+        public override void Dispose()
+        {
+            _viewStateService.Unregister(this);
+            base.Dispose();
         }
     }
 }

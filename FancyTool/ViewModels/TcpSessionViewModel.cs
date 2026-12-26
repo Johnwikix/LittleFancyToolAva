@@ -1,6 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Net;
 using System.Text;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -27,6 +27,7 @@ namespace FancyToolAva.ViewModels
             _app = app;
 
             _service.BytesReceived += OnBytesReceived;
+            _service.DataReceived += OnTextReceived;
             _service.DataSent += OnDataSent;
             _service.StatusChanged += OnStatusChanged;
             _service.ConnectionStateChanged += OnConnectionStateChanged;
@@ -65,7 +66,7 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value))
+                if (value is 0 or 1 && CanStart && SetProperty(ref field, value))
                 {
                     RefreshDisplayName();
                     if (!IsActive) StatusText = ReadyText;
@@ -97,7 +98,11 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value)) OnActiveChanged();
+                if (SetProperty(ref field, value))
+                {
+                    OnActiveChanged();
+                    NotifyClientCommands();
+                }
             }
         }
 
@@ -116,8 +121,22 @@ namespace FancyToolAva.ViewModels
         public string SelectedClient
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if (SetProperty(ref field, value ?? string.Empty)) NotifyClientCommands();
+            }
         } = string.Empty;
+
+        private void NotifyClientCommands()
+        {
+            KickClientCommand.NotifyCanExecuteChanged();
+            ClearClientSelectionCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(HasSelectedClient))]
+        private void ClearClientSelection() => SelectedClient = string.Empty;
+
+        private bool HasSelectedClient => IsListening && !string.IsNullOrEmpty(SelectedClient);
 
         public bool EnableFrameBreak
         {
@@ -171,9 +190,9 @@ namespace FancyToolAva.ViewModels
         {
             RestoreId(state.Id);
             ModeIndex = state.ModeIndex == 1 ? 1 : 0;
-            Address = state.Address;
-            Port = state.Port;
-            SendText = state.SendText;
+            Address = state.Address ?? string.Empty;
+            Port = state.Port ?? string.Empty;
+            SendText = state.SendText ?? string.Empty;
             IsHexSend = state.IsHexSend;
             IsHexDisplay = state.IsHexDisplay;
             EnableFrameBreak = state.EnableFrameBreak;
@@ -207,7 +226,7 @@ namespace FancyToolAva.ViewModels
         private string? ResolveTarget()
             => ModeIndex == 0 && !string.IsNullOrEmpty(SelectedClient) ? SelectedClient : null;
 
-        public override async Task SendManualAsync()
+        protected override async Task SendManualCoreAsync()
         {
             if (string.IsNullOrEmpty(SendText)) return;
             if (!IsActive)
@@ -217,24 +236,41 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
+            int generation = ConnectionGeneration;
             try
             {
-                await _service.SendAsync(SendText, IsHexSend, ResolveTarget()).ConfigureAwait(false);
+                await _service.SendAsync(SendText, IsHexSend, ResolveTarget(), ShutdownToken);
             }
             catch (Exception ex)
             {
-                var errMsg = LocalizationRegistry.Get("Tcp.Msg_SendFail", ex.Message);
-                Log.Enqueue(LogKind.Error, errMsg);
-                RaiseFault(errMsg);
+                ReportSendFailure(generation, "Tcp.Msg_SendFail", ex);
             }
         }
 
-        protected override Func<Task> CreatePollingSender()
+        protected override Func<CancellationToken, ValueTask<bool>> CreatePollingSender()
         {
             // 目标在开始时确定：之后更换列表选择不影响进行中的定时发送，要换目标就停止后重新开始。
             string? target = ResolveTarget();
             _pollTarget = target;
-            return () => _service.SendAsync(SendText, IsHexSend, target);
+            bool waitForClient = ModeIndex == 0 && target is null;
+            string text = SendText;
+            bool hex = IsHexSend;
+            return async ct =>
+            {
+                // 未选定目标时保持等待。尚无客户端的节拍不能消耗发送次数。
+                if (waitForClient && !_service.HasClients) return false;
+                try
+                {
+                    await _service.SendAsync(text, hex, target, ct).ConfigureAwait(false);
+                    return true;
+                }
+                catch (Exception ex) when (waitForClient && (ex is IOException or InvalidOperationException or System.Net.Sockets.SocketException)
+                    && _service.IsRunning && !_service.HasClients)
+                {
+                    // 客户端可能在检查与实际写入之间断开，广播继续等待下一次连接。
+                    return false;
+                }
+            };
         }
 
         private void StopPollingIfTargetGone(string? endpoint)
@@ -256,7 +292,19 @@ namespace FancyToolAva.ViewModels
             }
         }
 
-        private void OnBytesReceived(byte[] bytes) => OnReceived(bytes);
+        // 文本由每条 TCP 连接独立解码，HEX 仍直接使用原始字节。
+        private void OnBytesReceived(byte[] bytes) => OnReceived(bytes, hasTextCallback: true);
+
+        private void OnTextReceived(string text)
+        {
+            if (!IsHexDisplay) Log.EnqueueLine(LogKind.Rx, text);
+        }
+
+        protected override void OnHexDisplayChanged(bool hex)
+        {
+            if (hex) _service.DataReceived -= OnTextReceived;
+            else _service.DataReceived += OnTextReceived;
+        }
 
         private void OnDataSent(byte[] bytes) => OnSent(bytes);
 
@@ -264,19 +312,18 @@ namespace FancyToolAva.ViewModels
 
         private void OnConnectionStateChanged(object? sender, ConnectionEventArgs e)
         {
-            Dispatcher.UIThread.Post(() =>
+            DispatchConnectionEvent(() =>
             {
                 switch (e.Type)
                 {
                     case ConnectionEventType.Connected:
-                        if (ModeIndex == 1) IsConnected = true;
-                        else IsListening = true;
+                        if (!_service.IsRunning) return;
                         Log.Append(LogKind.System, e.Message);
                         break;
                     case ConnectionEventType.Disconnected:
+                        if (_service.IsRunning) return;
                         IsListening = false;
                         IsConnected = false;
-                        IsPolling = false;
                         CancelPolling();
                         Log.Append(LogKind.System, e.Message);
                         break;
@@ -297,7 +344,6 @@ namespace FancyToolAva.ViewModels
                         }
                         IsListening = false;
                         IsConnected = false;
-                        IsPolling = false;
                         CancelPolling();
                         Log.Append(LogKind.Error, e.Message);
                         break;
@@ -305,19 +351,32 @@ namespace FancyToolAva.ViewModels
                         Log.Append(LogKind.Warn, e.Message);
                         break;
                     case ConnectionEventType.Error:
-                        ConnectionStatus = ConnectionStatus.Error;
+                        if (!IsActive) ConnectionStatus = ConnectionStatus.Error;
                         Log.Append(LogKind.Error, e.Message);
                         break;
                 }
             });
         }
 
-        [RelayCommand]
+        protected override void NotifyConnectionCommands()
+        {
+            StartCommand.NotifyCanExecuteChanged();
+            StopCommand.NotifyCanExecuteChanged();
+        }
+
+        [RelayCommand(CanExecute = nameof(CanStart), AllowConcurrentExecutions = true)]
         private async Task Start()
         {
+            if (!CanStart) return;
             if (!int.TryParse(Port, out int portNum) || portNum < 1 || portNum > 65535)
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Tcp.Msg_InvalidPort"));
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(Address) || (ModeIndex == 0 && !IPAddress.TryParse(Address, out _)))
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get("Session.Msg_InvalidAddress"));
                 return;
             }
 
@@ -331,49 +390,25 @@ namespace FancyToolAva.ViewModels
                 return;
             }
 
-            int timeoutSec = Math.Max(1, _app.Preferences.ConnectionTimeoutSec);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-
-            try
+            bool server = ModeIndex == 0;
+            string address = Address;
+            await StartConnectionAsync(_app.Preferences.ConnectionTimeoutSec, async ct =>
             {
-                ConnectionStatus = ConnectionStatus.Connecting;
-
-                if (ModeIndex == 0)
-                {
-                    await _service.StartServerAsync(Address, portNum, cts.Token);
-                    IsListening = _service.IsRunning;
-                }
-                else
-                {
-                    await _service.ConnectClientAsync(Address, portNum, cts.Token);
-                    IsConnected = true;
-                }
-            }
-            catch (OperationCanceledException)
+                if (server) await _service.StartServerAsync(address, portNum, ct);
+                else await _service.ConnectClientAsync(address, portNum, ct);
+                return _service.IsRunning;
+            }, running =>
             {
-                IsListening = false;
-                IsConnected = false;
-                ConnectionStatus = ConnectionStatus.Idle;
-                var timeoutMsg = LocalizationRegistry.Get("Tcp.Msg_Timeout", timeoutSec);
-                Log.Append(LogKind.Warn, timeoutMsg);
-                RaiseFault(timeoutMsg);
-            }
-            catch (Exception ex)
-            {
-                IsListening = false;
-                IsConnected = false;
-                ConnectionStatus = ConnectionStatus.Error;
-                var failMsg = LocalizationRegistry.Get("Tcp.Msg_StartFail", ex.Message);
-                Log.Append(LogKind.Error, failMsg);
-                RaiseFault(failMsg);
-            }
+                if (server) IsListening = running;
+                else IsConnected = running;
+            }, "Tcp.Msg_Timeout", "Tcp.Msg_StartFail");
         }
 
-        [RelayCommand]
+        [RelayCommand(CanExecute = nameof(IsStartingOrActive))]
         private void Stop()
         {
-            CancelPolling();
-            IsPolling = false;
+            CancelConnection();
+            SelectedClient = string.Empty;
             if (ModeIndex == 0)
             {
                 _service.StopServer();
@@ -386,10 +421,10 @@ namespace FancyToolAva.ViewModels
             }
         }
 
-        [RelayCommand]
+        [RelayCommand(CanExecute = nameof(HasSelectedClient))]
         private void KickClient()
         {
-            if (string.IsNullOrEmpty(SelectedClient))
+            if (!HasSelectedClient)
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Tcp.Msg_NoClientSelected"));
                 return;
@@ -401,13 +436,18 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private async Task SaveData()
         {
-            await LogFileHelper.SaveAsync(Log, _fileDialogService, _notificationService, "Tcp");
+            await SaveSessionLogAsync(_fileDialogService, "Tcp");
         }
+
+        protected override Task StopTransportAsync() => _service.StopAsync();
 
         public override void Shutdown()
         {
             base.Shutdown();
+            IsConnected = false;
+            IsListening = false;
             _service.BytesReceived -= OnBytesReceived;
+            _service.DataReceived -= OnTextReceived;
             _service.DataSent -= OnDataSent;
             _service.StatusChanged -= OnStatusChanged;
             _service.ConnectionStateChanged -= OnConnectionStateChanged;

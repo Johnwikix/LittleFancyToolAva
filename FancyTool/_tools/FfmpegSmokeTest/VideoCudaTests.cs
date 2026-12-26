@@ -9,7 +9,7 @@ namespace FfmpegSmokeTest;
 
 internal static partial class Program
 {
-    private static unsafe int RunCudaVideoTests(string workDir)
+    private static unsafe int RunCudaVideoTests(string workDir, bool srOnly = false)
     {
         using var http = new HttpClient();
         var downloads = new ModelDownloadService(http, NullLogger<ModelDownloadService>.Instance);
@@ -36,6 +36,8 @@ internal static partial class Program
                 using var lease = sr.CreateSessionAsync(new VideoTranscodeOptions
                 { HardwareBackend = HardwareBackend.Nvidia, SuperResolutionEnabled = true, SuperResolutionModel = model.Model, SuperResolutionUseFp16 = half }).GetAwaiter().GetResult();
                 var gpu = (IVideoCudaUpscaler)lease;
+                if (!gpu.SupportsCuda || lease.Device.TensorRtDeviceId != 0)
+                    throw new InvalidOperationException("GPU binding did not select the tested CUDA device");
                 using var input = cuda.Allocate(size.Item1, size.Item2);
                 Upload(cuda, input.Frame, frames[0]);
                 foreach (int scale in new[] { 2, 4 })
@@ -49,38 +51,42 @@ internal static partial class Program
             }
             finally { foreach (var frame in frames) frame.Dispose(); }
         }
-        foreach (var model in Enum.GetValues<VideoInterpolationModel>())
-        foreach (var size in new[] { (17, 9), (170, 98), (640, 360) })
+        // 仅验证随应用分发的超分图时，不要求用户另行准备 RIFE 模型。
+        if (!srOnly)
         {
-            var frames = CreateCandidateFrames(size.Item1, size.Item2, 2);
-            try
+            foreach (var model in Enum.GetValues<VideoInterpolationModel>())
+            foreach (var size in new[] { (17, 9), (170, 98), (640, 360) })
             {
-                using var runner = new OrtBgraVideoFrameInterpolator(Path.Combine(AppPaths.ModelsDirectory, "Interpolation", VideoInterpolationService.GetModel(model).FileName),
-                    size.Item1, size.Item2, default, null, false);
-                var cudaRunner = (IVideoCudaInterpolator)(object)runner;
-                using var first = cuda.Allocate(size.Item1, size.Item2);
-                using var second = cuda.Allocate(size.Item1, size.Item2);
-                using var output = cuda.Allocate(size.Item1, size.Item2);
-                using var before = new SKBitmap(size.Item1, size.Item2, SKColorType.Bgra8888, SKAlphaType.Opaque);
-                for (int repeat = 0; repeat < 3; repeat++)
+                var frames = CreateCandidateFrames(size.Item1, size.Item2, 2);
+                try
                 {
-                    frames[1].GetPixelSpan()[Math.Min(20, frames[1].ByteCount - 1)] ^= 63;
-                    Upload(cuda, first.Frame, frames[0]); Upload(cuda, second.Frame, frames[1]);
-                    foreach (double amount in new[] { 1d / 6, .5, 5d / 6 })
+                    using var runner = new OrtBgraVideoFrameInterpolator(Path.Combine(AppPaths.ModelsDirectory, "Interpolation", VideoInterpolationService.GetModel(model).FileName),
+                        size.Item1, size.Item2, default, null, false);
+                    var cudaRunner = (IVideoCudaInterpolator)(object)runner;
+                    using var first = cuda.Allocate(size.Item1, size.Item2);
+                    using var second = cuda.Allocate(size.Item1, size.Item2);
+                    using var output = cuda.Allocate(size.Item1, size.Item2);
+                    using var before = new SKBitmap(size.Item1, size.Item2, SKColorType.Bgra8888, SKAlphaType.Opaque);
+                    for (int repeat = 0; repeat < 3; repeat++)
                     {
-                        runner.SetFrames(frames[0], frames[1], default);
-                        runner.Interpolate(amount, before, default);
-                        cudaRunner.SetCudaFrames(first.Frame, second.Frame, default);
-                        cudaRunner.InterpolateCuda(amount, output.Frame, default);
-                        using var after = Download(cuda, output.Frame);
-                        Record($"{model}/{size}/{repeat}/{amount}", before, after);
+                        frames[1].GetPixelSpan()[Math.Min(20, frames[1].ByteCount - 1)] ^= 63;
+                        Upload(cuda, first.Frame, frames[0]); Upload(cuda, second.Frame, frames[1]);
+                        foreach (double amount in new[] { 1d / 6, .5, 5d / 6 })
+                        {
+                            runner.SetFrames(frames[0], frames[1], default);
+                            runner.Interpolate(amount, before, default);
+                            cudaRunner.SetCudaFrames(first.Frame, second.Frame, default);
+                            cudaRunner.InterpolateCuda(amount, output.Frame, default);
+                            using var after = Download(cuda, output.Frame);
+                            Record($"{model}/{size}/{repeat}/{amount}", before, after);
+                        }
                     }
+                    if (!cuda.HoldPair(first.Frame, first.Frame, true) || cuda.HoldPair(first.Frame, second.Frame, false)) failed++;
                 }
-                if (!cuda.HoldPair(first.Frame, first.Frame, true) || cuda.HoldPair(first.Frame, second.Frame, false)) failed++;
+                finally { foreach (var frame in frames) frame.Dispose(); }
             }
-            finally { foreach (var frame in frames) frame.Dispose(); }
+            TestCudaCaptureIsolation(sr, cuda);
         }
-        TestCudaCaptureIsolation(sr, cuda);
         using (var black = new SKBitmap(64, 64, SKColorType.Bgra8888, SKAlphaType.Opaque))
         using (var white = new SKBitmap(64, 64, SKColorType.Bgra8888, SKAlphaType.Opaque))
         using (var first = cuda.Allocate(64, 64))
@@ -93,6 +99,7 @@ internal static partial class Program
             if (!cuda.HoldPair(first.Frame, second.Frame, true) || cuda.HoldPair(first.Frame, second.Frame, false))
                 throw new InvalidOperationException("CUDA scene detection changed");
         }
+        Console.WriteLine($"CUDA pixels: {records.Count} comparisons, {failed} failures, srOnly={srOnly}");
         File.WriteAllText(Path.Combine(workDir, "cuda-adapters.json"), JsonSerializer.Serialize(new { failed, records }, new JsonSerializerOptions { WriteIndented = true }));
         return failed == 0 ? 0 : 1;
     }

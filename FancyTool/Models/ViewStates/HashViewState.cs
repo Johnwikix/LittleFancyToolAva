@@ -1,6 +1,6 @@
 namespace FancyToolAva.Models.ViewStates;
 
-public class HashViewState
+public sealed record HashViewState
 {
     public string InputText { get; set; } = string.Empty;
     public string OutputText { get; set; } = string.Empty;

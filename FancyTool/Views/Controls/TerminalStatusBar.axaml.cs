@@ -5,11 +5,11 @@ namespace FancyToolAva.Views.Controls
 {
     public partial class TerminalStatusBar : UserControl
     {
-        public static readonly StyledProperty<int> RxCountProperty =
-            AvaloniaProperty.Register<TerminalStatusBar, int>(nameof(RxCount));
+        public static readonly StyledProperty<long> RxCountProperty =
+            AvaloniaProperty.Register<TerminalStatusBar, long>(nameof(RxCount));
 
-        public static readonly StyledProperty<int> TxCountProperty =
-            AvaloniaProperty.Register<TerminalStatusBar, int>(nameof(TxCount));
+        public static readonly StyledProperty<long> TxCountProperty =
+            AvaloniaProperty.Register<TerminalStatusBar, long>(nameof(TxCount));
 
         public static readonly StyledProperty<int> ErrorCountProperty =
             AvaloniaProperty.Register<TerminalStatusBar, int>(nameof(ErrorCount));
@@ -23,13 +23,13 @@ namespace FancyToolAva.Views.Controls
         public static readonly StyledProperty<string> RightDetailProperty =
             AvaloniaProperty.Register<TerminalStatusBar, string>(nameof(RightDetail), string.Empty);
 
-        public int RxCount
+        public long RxCount
         {
             get => GetValue(RxCountProperty);
             set => SetValue(RxCountProperty, value);
         }
 
-        public int TxCount
+        public long TxCount
         {
             get => GetValue(TxCountProperty);
             set => SetValue(TxCountProperty, value);

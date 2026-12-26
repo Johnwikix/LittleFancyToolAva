@@ -18,7 +18,7 @@ namespace FancyToolAva.Models
         /// <summary>全透明：无模糊无着色，直透桌面。</summary>
         Transparent = 3,
 
-        /// <summary>内部回退值：无效果纯色窗口（非 Windows 平台 / 不支持时使用，不在设置页展示）。</summary>
+        /// <summary>无效果纯色窗口，非 Windows 平台始终使用该模式。</summary>
         None = 4
     }
 }

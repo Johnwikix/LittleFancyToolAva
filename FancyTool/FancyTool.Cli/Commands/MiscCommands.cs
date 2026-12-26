@@ -48,14 +48,17 @@ internal static class MiscCommands
             : await SkillInstaller.UninstallAsync(agents, agentsMd, ctx.Zh, ctx.CancellationToken).ConfigureAwait(false);
         if (ctx.Json)
         {
-            ctx.WriteJson(results.Select(r => new { target = r.Target, path = r.Path, changed = r.Changed, message = r.Message }));
+            ctx.WriteJson(results.Select(r => new { target = r.Target, path = r.Path, changed = r.Changed, success = r.Success, message = r.Message }));
         }
         else
         {
             foreach (SkillInstallResult result in results)
-                ctx.WriteResult($"{result.Target}: {(result.Changed ? (ctx.Zh ? "已更新" : "updated") : (ctx.Zh ? "未更改" : "unchanged"))} {result.Path} - {result.Message}");
+            {
+                if (!result.Success) ctx.Error($"{result.Target} {result.Path} - {result.Message}");
+                else ctx.WriteResult($"{result.Target} {result.Path} - {result.Message}");
+            }
         }
-        return 0;
+        return results.All(result => result.Success) ? 0 : 1;
     }
 
     private static async Task<int> SkillPrintAsync(CliContext ctx)
@@ -69,10 +72,10 @@ internal static class MiscCommands
     private static IReadOnlyList<SkillAgentTarget>? ParseAgents(CliContext ctx)
     {
         string value = ctx.Args.Get("--agent", "all")!.Trim();
-        if (value.Length == 0 || string.Equals(value, "all", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(value, "all", StringComparison.OrdinalIgnoreCase))
             return null;
         var resolved = new List<SkillAgentTarget>();
-        foreach (string name in value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (string name in value.Split(',', StringSplitOptions.TrimEntries))
         {
             SkillAgentTarget? agent = SkillInstaller.ResolveAgent(name);
             if (agent is null)
@@ -82,6 +85,6 @@ internal static class MiscCommands
             if (!resolved.Contains(agent))
                 resolved.Add(agent);
         }
-        return resolved.Count > 0 ? resolved : null;
+        return resolved;
     }
 }

@@ -1,52 +1,80 @@
-using Avalonia;
-using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Threading;
 using FluentAvalonia.UI.Controls;
-using FancyToolAva.Services;
-using Microsoft.Extensions.Logging;
 using Serilog;
 
-namespace FancyToolAva.Services
-{
-    public class ContentDialogNotificationService : INotificationService
-    {
-        public void ShowError(string message) => Show(message, LocalizationRegistry.Get("Dialog.Title_Error"), Log.Error);
-        public void ShowSuccess(string message) => Show(message, LocalizationRegistry.Get("Dialog.Title_Success"), Log.Information);
-        public void ShowInfo(string message) => Show(message, LocalizationRegistry.Get("Dialog.Title_Info"), Log.Information);
-        public void ShowWarn(string message) => Show(message, LocalizationRegistry.Get("Dialog.Title_Warning"), Log.Warning);
+namespace FancyToolAva.Services;
 
-        private static async void Show(string message, string title, Action<string, object[]> logAction)
+/// <summary>跨线程通知只投递一次 UI 唤醒。合并相同消息，防止错误风暴占满消息循环。</summary>
+public sealed class ContentDialogNotificationService(ContentDialogService dialogs) : INotificationService
+{
+    private const int MaxPending = 8;
+    private readonly record struct Notice(string TitleKey, string Message);
+    private readonly Queue<Notice> _pending = new();
+    private readonly Lock _sync = new();
+    private Notice? _showing;
+    private bool _scheduled;
+    private int _omitted;
+
+    public void ShowError(string message) => Enqueue("Dialog.Title_Error", message);
+    public void ShowSuccess(string message) => Enqueue("Dialog.Title_Success", message);
+    public void ShowInfo(string message) => Enqueue("Dialog.Title_Info", message);
+    public void ShowWarn(string message) => Enqueue("Dialog.Title_Warning", message);
+
+    private void Enqueue(string titleKey, string message)
+    {
+        var next = new Notice(titleKey, message);
+        lock (_sync)
         {
-            logAction("UI notification: {Title} - {Message}", [title, message]);
-            // Ensure dialog is shown on UI thread
-            if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess() == false)
+            if (_showing == next || _pending.Contains(next)) return;
+            if (_pending.Count >= MaxPending)
             {
-                Avalonia.Threading.Dispatcher.UIThread.Post(() => Show(message, title, logAction));
+                _omitted++;
                 return;
             }
+            _pending.Enqueue(next);
+            if (_scheduled) return;
+            _scheduled = true;
+        }
+        Dispatcher.UIThread.Post(() => _ = DrainAsync());
+    }
+
+    private async Task DrainAsync()
+    {
+        while (true)
+        {
+            Notice notice;
+            int omitted;
+            lock (_sync)
+            {
+                _showing = null;
+                if (!dialogs.CanShow) _pending.Clear();
+                if (!_pending.TryDequeue(out notice))
+                {
+                    _omitted = 0;
+                    _scheduled = false;
+                    return;
+                }
+                _showing = notice;
+                omitted = _omitted;
+                _omitted = 0;
+            }
+
             try
             {
-                if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
-                    && desktop.MainWindow is Window window)
+                // 通知正文可能包含文件路径、输入或设备返回值，不能把整段内容复制到日志。
+                string text = omitted == 0 ? notice.Message : notice.Message + "\n\n" +
+                    LocalizationRegistry.Get("Dialog.Msg_Omitted", omitted);
+                await dialogs.ShowAsync(new FAContentDialog
                 {
-                    var dialog = new FAContentDialog
-                    {
-                        Title = title,
-                        Content = new SelectableTextBlock
-                        {
-                            Text = message,
-                            Margin = new(20),
-                            TextWrapping = Avalonia.Media.TextWrapping.Wrap
-                        },
-                        CloseButtonText = LocalizationRegistry.Get("Common.Button_OK"),
-                        DefaultButton = FAContentDialogButton.Close,
-                    };
-                    await dialog.ShowAsync();
-                }
+                    Title = LocalizationRegistry.Get(notice.TitleKey),
+                    Content = dialogs.MessageBody(text),
+                    CloseButtonText = LocalizationRegistry.Get("Common.Button_OK"),
+                    DefaultButton = FAContentDialogButton.Close
+                });
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            catch (Exception ex)
             {
-                Log.Debug(ex, "Notification dialog failed: {Title} - {Message}", title, message);
+                Log.Warning(ex, "无法显示通知 {Category}", notice.TitleKey);
             }
         }
     }

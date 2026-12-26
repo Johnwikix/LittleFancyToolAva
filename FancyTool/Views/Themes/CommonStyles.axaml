@@ -1,4 +1,4 @@
-﻿<Styles xmlns="https://github.com/avaloniaui"
+<Styles xmlns="https://github.com/avaloniaui"
        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
        xmlns:sys="clr-namespace:System;assembly=mscorlib"
        xmlns:helpers="using:FancyToolAva.Helpers"
@@ -170,7 +170,11 @@
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
 
-    <!-- Caption / muted status text -->
+    <!-- 仅遮盖显示。用户主动显示时解除密码框限制，便于复制与校对密钥。 -->
+    <Style Selector="TextBox.MaskedKey">
+        <Setter Property="PasswordChar" Value="●" />
+    </Style>
+
     <Style Selector="TextBlock.Caption">
         <Setter Property="FontSize" Value="{StaticResource CaptionFontSize}" />
         <Setter Property="Foreground" Value="{DynamicResource TextFillColorTertiaryBrush}" />

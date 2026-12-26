@@ -147,38 +147,19 @@ namespace FancyToolAva.Utils
                 256 => 32,
                 _ => throw new ArgumentException("Invalid bit length. Supported: 64, 128, 192, 256.")
             };
-            byte[] keyBytes = new byte[length];
-            if (keyIvType == "text")
+            if (keyIvType == "text") return RandomNumberGenerator.GetString(ValidChars, length);
+            Span<byte> keyBytes = stackalloc byte[length];
+            RandomNumberGenerator.Fill(keyBytes);
+            try
             {
-                var key = new StringBuilder(length);
-                Span<byte> randBytes = stackalloc byte[length];
-                RandomNumberGenerator.Fill(randBytes);
-                for (int i = 0; i < length; i++)
+                return keyIvType switch
                 {
-                    int index = randBytes[i] % ValidChars.Length;
-                    key.Append(ValidChars[index]);
-                }
-                return key.ToString();
+                    "base64" => Convert.ToBase64String(keyBytes),
+                    "hex" => Convert.ToHexString(keyBytes),
+                    _ => throw new ArgumentException(Services.LocalizationRegistry.Get("Encrypt.Msg_InvalidFormat", keyIvType))
+                };
             }
-            if (keyIvType == "base64")
-            {
-                RandomNumberGenerator.Fill(keyBytes);
-                return Convert.ToBase64String(keyBytes);
-            }
-            if (keyIvType == "hex")
-            {
-                RandomNumberGenerator.Fill(keyBytes);
-                return HexToStr(keyBytes);
-            }
-            throw new ArgumentException($"Unsupported keyIvType: {keyIvType}");
-        }
-
-        private static string HexToStr(byte[] bytes)
-        {
-            var sb = new StringBuilder(bytes.Length * 2);
-            foreach (byte b in bytes)
-                sb.Append(b.ToString("X2"));
-            return sb.ToString();
+            finally { CryptographicOperations.ZeroMemory(keyBytes); }
         }
 
         public static CipherMode EncryptMode(string mode)

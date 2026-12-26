@@ -1,191 +1,137 @@
-using FancyToolAva.Cli;
+using System.Globalization;
 
 namespace FancyToolAva.Cli;
 
 public sealed class CliUsageException(string message) : Exception(message);
 
-/// <summary>CLI 参数解析：选项别名归一化、重复值保留顺序、未知选项检测。</summary>
+/// <summary>按命令目录解析选项，统一别名，保留片段和重复输入的原始顺序。</summary>
 public sealed class CliArgs
 {
-    private readonly Dictionary<string, List<string?>> _values = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _canonical = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _valueOptions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _allowed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<string>> _values = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string Name, CliOptionSpec Spec)> _options = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<KeyValuePair<string, string?>> _ordered = [];
-    private readonly List<string> _positionals = [];
+    private readonly bool _zh;
 
-    public IReadOnlyList<string> Positionals => _positionals;
+    private CliArgs(IEnumerable<CliOptionSpec> specs, bool zh)
+    {
+        _zh = zh;
+        foreach (CliOptionSpec spec in specs)
+        {
+            string[] tokens = [.. spec.Tokens];
+            string name = tokens.FirstOrDefault(t => t.StartsWith("--", StringComparison.Ordinal)) ?? tokens[0];
+            foreach (string token in tokens) _options[token] = (name, spec);
+        }
+    }
 
     public IReadOnlyList<KeyValuePair<string, string?>> Ordered => _ordered;
 
-    public IReadOnlyCollection<string> UnknownOptions { get; private set; } = [];
-
-    public static CliArgs Parse(IReadOnlyList<string> tokens, IReadOnlyList<CliOptionSpec> specs)
+    public static CliArgs Parse(IReadOnlyList<string> tokens, IEnumerable<CliOptionSpec> specs, bool zh)
     {
-        var args = new CliArgs();
-        args.Register(specs);
-        var unknown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
+        var args = new CliArgs(specs, zh);
         for (int i = 0; i < tokens.Count; i++)
         {
             string token = tokens[i];
-            if (token == "--")
-            {
-                for (int j = i + 1; j < tokens.Count; j++) args._positionals.Add(tokens[j]);
-                break;
-            }
-            if (!token.StartsWith('-') || token == "-")
-            {
-                args._positionals.Add(token);
-                continue;
-            }
-
-            string rawName = token;
-            string? inlineValue = null;
             int equals = token.IndexOf('=');
-            if (equals > 0)
+            string alias = equals < 0 ? token : token[..equals];
+            if (!args._options.TryGetValue(alias, out var option))
             {
-                rawName = token[..equals];
-                inlineValue = token[(equals + 1)..];
+                if (!alias.StartsWith('-') || alias is "-" or "--")
+                    throw new CliUsageException(zh ? "命令不接受位置参数。" : "Unexpected positional argument.");
+                throw new CliUsageException(zh ? $"未知选项 {alias}。" : $"Unknown option {alias}.");
             }
 
-            string canonical = args._canonical.TryGetValue(rawName, out string? mapped) ? mapped : rawName;
-            if (!args._allowed.Contains(canonical)) unknown.Add(rawName);
-
-            string? value = inlineValue;
-            if (value is null && args._valueOptions.Contains(canonical))
+            (string name, CliOptionSpec spec) = option;
+            string? value = equals < 0 ? null : token[(equals + 1)..];
+            if (spec.Value is not null)
             {
-                if (i + 1 < tokens.Count && !tokens[i + 1].StartsWith('-'))
-                {
+                if (value is null && i + 1 < tokens.Count && args.CanBeValue(tokens[i + 1], name))
                     value = tokens[++i];
-                }
+                if (value is null || (name != "--text" && string.IsNullOrWhiteSpace(value)))
+                    throw new CliUsageException(zh ? $"{alias} 缺少参数值。" : $"Missing value for {alias}.");
             }
-            else if (value is null && !args._valueOptions.Contains(canonical)
-                     && i + 1 < tokens.Count && !tokens[i + 1].StartsWith('-')
-                     && unknown.Contains(rawName))
+            else if (value is not null)
             {
-                // 未知选项也消费一个值，避免把值误报成多余位置参数。
-                value = tokens[++i];
+                value = value.ToLowerInvariant() switch
+                {
+                    string flag when IsTrue(flag) => "true",
+                    "false" or "0" or "no" or "off" => "false",
+                    _ => throw new CliUsageException(zh ? $"{alias} 需要布尔值。" : $"{alias} requires a boolean value."),
+                };
             }
 
-            args.Add(canonical, value);
+            if (!args._values.TryGetValue(name, out var list))
+                args._values[name] = list = [];
+            else if (!spec.Repeatable)
+                throw new CliUsageException(zh ? $"请勿重复指定 {name}。" : $"Specify {name} only once.");
+            list.Add(value ?? "true");
+            args._ordered.Add(new(name, value));
         }
 
-        args.UnknownOptions = unknown;
+        args.GetChoice("--lang", null, "zh", "en", "zh-CN", "en-US");
+        if ((args.Has("--input") ? 1 : 0) + (args.Has("--text") ? 1 : 0) + (args.GetBool("--stdin") ? 1 : 0) > 1)
+            throw new CliUsageException(zh ? "-i、-t 与 --stdin 只能选一项。" : "Use only one of -i, -t or --stdin.");
+        if (args.Has("--out") && args.Has("--out-dir"))
+            throw new CliUsageException(zh ? "-o 与 --out-dir 不能同时使用。" : "Use either -o or --out-dir.");
+        if (args.Has("--key-value") && args.Has("--key"))
+            throw new CliUsageException(zh ? "-k 与 --key-value 不能同时使用。" : "Use either -k or --key-value.");
+        if (args.Has("--key-file") && (args.Has("--key") || args.Has("--iv")))
+            throw new CliUsageException(zh ? "--key-file 不能同时指定 -k 或 --iv。" : "Do not combine --key-file with -k or --iv.");
         return args;
     }
 
-    private void Register(IReadOnlyList<CliOptionSpec> specs)
+    internal static bool IsTrue(string value) => value.ToLowerInvariant() is "true" or "1" or "yes" or "on";
+
+    private bool CanBeValue(string value, string name)
     {
-        foreach (CliOptionSpec option in specs)
-        {
-            IReadOnlyList<string> tokens = option.Tokens.ToList();
-            string canonical = tokens.FirstOrDefault(t => t.StartsWith("--", StringComparison.Ordinal))
-                               ?? tokens[0];
-            _allowed.Add(canonical);
-            if (option.Value is not null) _valueOptions.Add(canonical);
-            foreach (string token in tokens)
-            {
-                _canonical[token] = canonical;
-                _allowed.Add(token);
-                if (option.Value is not null) _valueOptions.Add(token);
-            }
-        }
-        _canonical["-help"] = "--help";
-        _allowed.Add("-help");
+        if (!value.StartsWith('-') || value.Length == 1 || char.IsAsciiDigit(value[1]) || value[1] == '.') return true;
+        if (name is "--key-value" or "--key" && value.StartsWith("-----BEGIN ", StringComparison.Ordinal)) return true;
+        // 自动生成的文本密钥或 IV 也可能以短横线开头。与选项撞名时仍可用 --key=...。
+        if (name is not ("--key" or "--iv") || value.Length is not (8 or 16 or 24 or 32)) return false;
+        int equals = value.IndexOf('=');
+        return !_options.ContainsKey(equals < 0 ? value : value[..equals]);
     }
 
-    private void Add(string name, string? value)
-    {
-        if (!_values.TryGetValue(name, out List<string?>? list))
-        {
-            list = [];
-            _values[name] = list;
-        }
-        list.Add(value);
-        _ordered.Add(new(name, value));
-    }
-
-    private string Canonical(string name) => _canonical.TryGetValue(name, out string? mapped) ? mapped : name;
+    private string Canonical(string name) => _options.TryGetValue(name, out var option) ? option.Name : name;
 
     public bool Has(string name) => _values.ContainsKey(Canonical(name));
 
-    public string? Get(string name, string? fallback = null)
-    {
-        if (!_values.TryGetValue(Canonical(name), out List<string?>? list) || list.Count == 0) return fallback;
-        return list[^1] ?? fallback;
-    }
+    public string? Get(string name, string? fallback = null) =>
+        _values.TryGetValue(Canonical(name), out var list) ? list[^1] : fallback;
 
-    public string Require(string name, string zhMessage)
-    {
-        string? value = Get(name);
-        if (string.IsNullOrWhiteSpace(value)) throw new CliUsageException(zhMessage);
-        return value;
-    }
+    public bool GetBool(string name) => Has(name) && Get(name) != "false";
 
-    public IReadOnlyList<string> GetAll(string name)
-    {
-        if (!_values.TryGetValue(Canonical(name), out List<string?>? list)) return [];
-        return list.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v!).ToList();
-    }
+    public string Require(string name, string message) => Get(name) ?? throw new CliUsageException(message);
 
-    public int GetInt(string name, int fallback)
-    {
-        string? value = Get(name);
-        if (value is null) return fallback;
-        return int.TryParse(value, out int parsed) ? parsed : throw new CliUsageException($"Invalid integer for {name}: {value}");
-    }
+    public IReadOnlyList<string> GetAll(string name) =>
+        _values.TryGetValue(Canonical(name), out var list) ? list : [];
+
+    public int GetInt(string name, int fallback) => GetNullableInt(name) ?? fallback;
 
     public int? GetNullableInt(string name)
     {
-        string? value = Get(name);
-        if (value is null) return null;
-        return int.TryParse(value, out int parsed) ? parsed : throw new CliUsageException($"Invalid integer for {name}: {value}");
+        if (Get(name) is not { } value) return null;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)) return parsed;
+        throw new CliUsageException(_zh ? $"{name} 需要整数。" : $"{name} requires an integer.");
     }
 
-    public double GetDouble(string name, double fallback)
-    {
-        string? value = Get(name);
-        if (value is null) return fallback;
-        return double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed)
-            ? parsed : throw new CliUsageException($"Invalid number for {name}: {value}");
-    }
+    public double GetDouble(string name, double fallback) => GetNullableDouble(name) ?? fallback;
 
     public double? GetNullableDouble(string name)
     {
-        string? value = Get(name);
-        if (value is null) return null;
-        return double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed)
-            ? parsed : throw new CliUsageException($"Invalid number for {name}: {value}");
-    }
-
-    public bool GetBool(string name)
-    {
-        string? value = Get(name);
-        if (value is null) return Has(name);
-        return value.ToLowerInvariant() switch
-        {
-            "false" or "0" or "no" or "off" => false,
-            _ => true,
-        };
-    }
-
-    public TEnum GetEnum<TEnum>(string name, TEnum fallback) where TEnum : struct, Enum
-    {
-        string? value = Get(name);
-        if (value is null) return fallback;
-        if (Enum.TryParse(value, ignoreCase: true, out TEnum parsed) && Enum.IsDefined(parsed)) return parsed;
-        throw new CliUsageException($"Invalid value for {name}: {value}. Allowed: {string.Join(", ", Enum.GetNames<TEnum>())}");
+        if (Get(name) is not { } value) return null;
+        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) && double.IsFinite(parsed))
+            return parsed;
+        throw new CliUsageException(_zh ? $"{name} 需要有限数值。" : $"{name} requires a finite number.");
     }
 
     public string? GetChoice(string name, string? fallback, params string[] allowed)
     {
-        string? value = Get(name);
-        if (value is null) return fallback;
+        if (Get(name) is not { } value) return fallback;
         foreach (string candidate in allowed)
         {
             if (string.Equals(candidate, value, StringComparison.OrdinalIgnoreCase)) return candidate;
         }
-        throw new CliUsageException($"Invalid value for {name}: {value}. Allowed: {string.Join(", ", allowed)}");
+        string choices = string.Join(", ", allowed);
+        throw new CliUsageException(_zh ? $"{name} 仅支持 {choices}。" : $"{name} must be one of {choices}.");
     }
 }

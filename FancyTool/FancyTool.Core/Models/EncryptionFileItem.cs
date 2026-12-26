@@ -1,5 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
+using FancyToolAva.Services;
 
 namespace FancyToolAva.Models;
 
@@ -12,104 +12,30 @@ public enum EncryptionFileStatus
     Failed
 }
 
-public partial class EncryptionFileItem : ObservableObject
+public partial class EncryptionFileItem(string filePath) : BatchFileItem(filePath)
 {
-    public string FilePath { get; }
-    public string FileName => Path.GetFileName(FilePath);
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StatusDisplay), nameof(ProgressDisplay))]
+    public partial EncryptionFileStatus Status { get; set; }
 
-    private string? _outputPath;
-    private EncryptionFileStatus _status = EncryptionFileStatus.Pending;
-    private string? _errorMessage;
-    private double _progress;
-    private string _statusDisplay = "Pending";
-    private string _progressDisplay = "";
-
-    public string? OutputPath
+    public override string StatusDisplay => Status switch
     {
-        get => _outputPath;
-        set => SetProperty(ref _outputPath, value);
-    }
+        EncryptionFileStatus.Encrypting => LocalizationRegistry.Get("FileItem.Status_Encrypting"),
+        EncryptionFileStatus.Decrypting => LocalizationRegistry.Get("FileItem.Status_Decrypting"),
+        EncryptionFileStatus.Completed => LocalizationRegistry.Get("FileItem.Status_Done"),
+        EncryptionFileStatus.Failed => FailureText,
+        _ => LocalizationRegistry.Get("FileItem.Status_Pending")
+    };
 
-    public EncryptionFileStatus Status
+    public override string ProgressDisplay => Status switch
     {
-        get => _status;
-        set
-        {
-            if (SetProperty(ref _status, value))
-                RefreshStatusDisplay();
-        }
-    }
+        EncryptionFileStatus.Encrypting or EncryptionFileStatus.Decrypting => $" {Progress * 100:F0}%",
+        EncryptionFileStatus.Completed => " 100%",
+        _ => string.Empty
+    };
 
-    public string? ErrorMessage
-    {
-        get => _errorMessage;
-        set
-        {
-            if (SetProperty(ref _errorMessage, value))
-                RefreshStatusDisplay();
-        }
-    }
+    internal override void ResetStatus() => Status = EncryptionFileStatus.Pending;
 
-    public double Progress
-    {
-        get => _progress;
-        set
-        {
-            if (SetProperty(ref _progress, value))
-                RefreshProgressDisplay();
-        }
-    }
-
-    public EncryptionFileItem(string filePath)
-    {
-        FilePath = filePath;
-    }
-
-    [RelayCommand]
-    private void Remove()
-    {
-        if (Owner is { } owner)
-        {
-            owner.Remove(this);
-        }
-    }
-
-    internal IEncryptionFileItemOwner? Owner { get; set; }
-
-    public string StatusDisplay => _statusDisplay;
-
-    public string ProgressDisplay => _progressDisplay;
-
-    private void RefreshStatusDisplay()
-    {
-        _statusDisplay = _status switch
-        {
-            EncryptionFileStatus.Pending => FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_Pending"),
-            EncryptionFileStatus.Encrypting => FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_Encrypting"),
-            EncryptionFileStatus.Decrypting => FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_Decrypting"),
-            EncryptionFileStatus.Completed => FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_Done"),
-            EncryptionFileStatus.Failed => string.IsNullOrEmpty(_errorMessage)
-                ? FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_Failed")
-                : FancyToolAva.Services.LocalizationRegistry.Get("FileItem.Status_FailedWithError", _errorMessage),
-            _ => ""
-        };
-        OnPropertyChanged(nameof(StatusDisplay));
-    }
-
-    private void RefreshProgressDisplay()
-    {
-        _progressDisplay = _status switch
-        {
-            EncryptionFileStatus.Encrypting => $" {_progress * 100:F0}%",
-            EncryptionFileStatus.Decrypting => $" {_progress * 100:F0}%",
-            EncryptionFileStatus.Completed => " 100%",
-            _ => ""
-        };
-        OnPropertyChanged(nameof(ProgressDisplay));
-    }
-}
-
-internal interface IEncryptionFileItemOwner
-{
-    void Remove(EncryptionFileItem item);
+    internal override void Complete(bool success) =>
+        Status = success ? EncryptionFileStatus.Completed : EncryptionFileStatus.Failed;
 }

@@ -26,12 +26,8 @@ internal sealed class VideoGpuHostMemory : IDisposable
         bool transferred = false;
         try
         {
-            var ep = OrtEnv.Instance().GetEpDevices().FirstOrDefault(d => WindowsMlAccelerator.IsTensorRtProvider(d.EpName)
-                && d.EpOptions.Entries.TryGetValue("device_id", out string? value)
-                && value == id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            if (ep == null) return null;
-            memory = ep.GetMemoryInfo(OrtDeviceMemoryType.HOST_ACCESSIBLE);
-            if (memory == null || memory.IsInvalid) return null;
+            memory = WindowsMlAccelerator.TensorRtMemory(id, OrtDeviceMemoryType.HOST_ACCESSIBLE);
+            if (memory == null) return null;
             allocator = new OrtAllocator(session, memory);
             var result = new VideoGpuHostMemory(memory, allocator);
             transferred = true;

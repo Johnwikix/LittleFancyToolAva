@@ -245,7 +245,7 @@ public sealed unsafe partial class VideoTranscodeService
                 {
                     _previewConverter.Report(frame, _trimStart + frame->pts * ffmpeg.av_q2d(_timeBase), _preview);
                     if (_source == null) EncodeCuda(frame);
-                    else PushVideoFrame(_source, _sink, frame, _filterFrame, _encoder, _output, _stream, _packet, _total, _progress, this);
+                    else PushVideoFrame(_source, _sink, frame, _filterFrame, _encoder, _output, _stream, _packet, _total, _progress, _stop.Token, this);
                 }
                 finally { ffmpeg.av_frame_free(&frame); }
             }
@@ -253,7 +253,7 @@ public sealed unsafe partial class VideoTranscodeService
             {
             int filterResult = ffmpeg.av_buffersrc_add_frame(_source, null);
             if (filterResult < 0) throw FFmpegNative.CreateException(filterResult, "CUDA fallback filter flush");
-            DrainSinkInto(_sink, _filterFrame, _encoder, _output, _stream, _packet, _total, _progress, this);
+            DrainSinkInto(_sink, _filterFrame, _encoder, _output, _stream, _packet, _total, _progress, _stop.Token, this);
             }
             int result = 0;
             using (_source == null ? VideoGpuWorkGate.Enter(_stop.Token) : default)
@@ -265,13 +265,13 @@ public sealed unsafe partial class VideoTranscodeService
         private void EncodeCuda(AVFrame* frame)
         {
             long stamp = VideoPipelineMetrics.Start();
-            SetFrameColor(frame, _encoder);
+            PrepareFrameForEncoding(frame, _encoder);
             frame->pts = ffmpeg.av_rescale_q(frame->pts, _timeBase, _encoder->time_base);
             if (frame->duration > 0) frame->duration = ffmpeg.av_rescale_q(frame->duration, _timeBase, _encoder->time_base);
             int result;
             using (VideoGpuWorkGate.Enter(_stop.Token)) result = ffmpeg.avcodec_send_frame(_encoder, frame);
             if (result < 0) throw FFmpegNative.CreateException(result, "CUDA NVENC frame");
-            if (_total > 0) _progress?.Report(Math.Clamp(frame->pts * ffmpeg.av_q2d(_encoder->time_base) / _total, 0, 1));
+            if (_total > 0) _progress?.Report(FrameFraction(frame->pts * ffmpeg.av_q2d(_encoder->time_base), _total));
             DrainPackets(_encoder, _output, _stream, _packet, _encoder->time_base, this);
             (_progress as EncodingProgress)?.ReportFrame();
             VideoPipelineMetrics.Record(VideoPipelineMetrics.Phase.Encode, stamp);

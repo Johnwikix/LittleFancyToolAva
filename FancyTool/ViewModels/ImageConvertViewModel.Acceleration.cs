@@ -15,17 +15,19 @@ public partial class ImageConvertViewModel
         {
             if (SetProperty(ref field, value))
             {
-                InstallSrAccelerationCommand.NotifyCanExecuteChanged();
-                StartConvertCommand.NotifyCanExecuteChanged();
+                RefreshCommands();
+                ResumeCommand.NotifyCanExecuteChanged();
             }
         }
     }
 
-    private bool CanInstallSrAcceleration() => !IsBusy && !IsHardwareInstalling;
+    private bool CanInstallSrAcceleration() => CanEditOptions && HasWindowsAcceleration;
 
     [RelayCommand(CanExecute = nameof(CanInstallSrAcceleration))]
     private async Task InstallSrAcceleration()
     {
+        if (!CanInstallSrAcceleration()) return;
+        using var work = Operations.Begin();
         IsHardwareInstalling = true;
         using var cancellation = _hardwareInstallCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         try
@@ -37,8 +39,23 @@ public partial class ImageConvertViewModel
             SrDeviceText = LocalizationRegistry.Get("VideoTranscode.Sr_HardwareReady");
         }
         catch (OperationCanceledException) { SrDeviceText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled"); }
-        catch (Exception ex) { SrDeviceText = ex.Message; _notificationService.ShowError(ex.Message); }
-        finally { _hardwareInstallCts = null; IsHardwareInstalling = false; }
+        catch (Exception ex)
+        {
+            SrDeviceText = ex.Message;
+            if (!IsDisposed && !Operations.Stopping) Notifications.ShowError(ex.Message);
+        }
+        finally
+        {
+            _hardwareInstallCts = null;
+            IsHardwareInstalling = false;
+        }
+    }
+
+    public override Task StopAsync()
+    {
+        Task finished = base.StopAsync();
+        UiOperationTracker.Cancel(_hardwareInstallCts);
+        return finished;
     }
 
     [RelayCommand]

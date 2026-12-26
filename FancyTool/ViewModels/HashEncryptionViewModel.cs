@@ -1,243 +1,120 @@
-using Avalonia.Threading;
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Lang.Avalonia;
 using FancyToolAva.Algorithms;
 using FancyToolAva.Algorithms.Encryption;
 using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public partial class HashEncryptionViewModel : HashViewModelBase, IViewState
 {
-    public partial class HashEncryptionViewModel : HashViewModelBase, IViewState
+    private sealed record AlgorithmOption(string Name, IEncryptionAbstract Encryption, string[] Modes, int[] OutputLengths);
+
+    private readonly AlgorithmOption[] _options =
+    [
+        new("MD5", new Md5Encryption(), [], [32, 16]),
+        new("SHA", new SHAEncrpytion(), ["SHA1", "SHA256", "SHA384", "SHA512"], []),
+        new("SM3", new SM3Encryption(), [], [])
+    ];
+
+    public HashEncryptionViewModel(IViewStateService viewStateService, INotificationService notifications)
+        : base(notifications) => InitializeAlgorithms(_options.Select(o => o.Name).ToArray(), viewStateService, this);
+
+    private AlgorithmOption Current => _options[AlgorithmIndex];
+    public string[] Modes => Current.Modes;
+    public int[] OutputLengths => Current.OutputLengths;
+    public bool IsModeVisible => Modes.Length > 0;
+    public bool IsOutputLengthVisible => OutputLengths.Length > 0;
+
+    public string? SelectedMode
     {
-        private enum AlgorithmKind
+        get;
+        set
         {
-            Md5,
-            Sha,
-            Sm3
+            if (!SetChoice(ref field, value, Modes)) return;
+            OutputText = string.Empty;
+            OnPropertyChanged(nameof(ModeIndex));
         }
+    }
 
-        private sealed class AlgorithmOption
+    public int ModeIndex => SelectedMode == null ? 0 : Math.Max(Array.IndexOf(Modes, SelectedMode), 0);
+
+    public int? SelectedOutputLength
+    {
+        get;
+        set
         {
-            public required string Name { get; init; }
-            public required AlgorithmKind Kind { get; init; }
-            public required IEncryptionAbstract Encryption { get; init; }
-            public string[] Modes { get; init; } = [];
-            public int[] OutputLengths { get; init; } = [];
+            if (!SetChoice(ref field, value, OutputLengths)) return;
+            OutputText = string.Empty;
+            OnPropertyChanged(nameof(OutputLengthIndex));
         }
+    }
 
-        private readonly AlgorithmOption[] _options;
-        private readonly Dictionary<string, HashViewState> _algoStates = [];
-        private AlgorithmOption _current;
-        private bool _isRestoring;
+    public int OutputLengthIndex => SelectedOutputLength.HasValue ? Math.Max(Array.IndexOf(OutputLengths, SelectedOutputLength.Value), 0) : 0;
 
-        public string[] Algorithms
+    protected override HashViewState CaptureCurrent() => new()
+    {
+        InputText = InputText,
+        OutputText = OutputText,
+        CaseIndex = CaseIndex,
+        SelectedMode = SelectedMode,
+        SelectedOutputLength = SelectedOutputLength
+    };
+
+    protected override void RestoreCurrent(HashViewState? state)
+    {
+        OnPropertyChanged(nameof(Modes));
+        OnPropertyChanged(nameof(OutputLengths));
+        OnPropertyChanged(nameof(IsModeVisible));
+        OnPropertyChanged(nameof(IsOutputLengthVisible));
+
+        CaseIndex = state != null && (uint)state.CaseIndex < (uint)Cases.Length ? state.CaseIndex : 0;
+        SelectedMode = state?.SelectedMode is { } mode && Modes.Contains(mode) ? mode : Modes.FirstOrDefault();
+        SelectedOutputLength = state?.SelectedOutputLength is int length && OutputLengths.Contains(length)
+            ? length : IsOutputLengthVisible ? OutputLengths[0] : null;
+        OnPropertyChanged(nameof(SelectedMode));
+        OnPropertyChanged(nameof(SelectedOutputLength));
+
+        if (state != null) InputText = state.InputText;
+        // 只读摘要应与恢复后的选项匹配。损坏的存档不能把大段任意文本送进结果框。
+        int expectedLength = SelectedOutputLength ?? SelectedMode switch
         {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
+            "SHA1" => 40,
+            "SHA384" => 96,
+            "SHA512" => 128,
+            _ => 64
+        };
+        OutputText = state != null && InputText.Length != 0 && state.CaseIndex == CaseIndex &&
+            state.SelectedMode == SelectedMode && state.SelectedOutputLength == SelectedOutputLength &&
+            state.OutputText?.Length == expectedLength && state.OutputText.All(Uri.IsHexDigit)
+            ? state.OutputText : string.Empty;
+    }
 
-        public int AlgorithmIndex
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnAlgorithmChanged(value);
-                }
-            }
-        }
+    protected override void NotifyCommands() => EncryptCommand.NotifyCanExecuteChanged();
 
-        public string[] Modes
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
+    [RelayCommand(CanExecute = nameof(CanUseInput))]
+    private Task Encrypt()
+    {
+        if (!CanUseInput()) return Task.CompletedTask;
+        var encryption = Current.Encryption;
+        string input = InputText;
+        string letterCase = Cases[CaseIndex];
+        int length = SelectedOutputLength ?? 0;
+        string? mode = SelectedMode;
+        return RunWorkerAsync(() => encryption.Encrypt(input, letterCase, length, mode),
+            result => OutputText = result, "Hash.Msg_Failed");
+    }
 
-        public int[] OutputLengths
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
+    string IViewState.ViewName => "hashView";
 
-        public string? SelectedMode
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(ModeIndex));
-                }
-            }
-        }
+    object IViewState.CaptureState() => new HashEncryptionViewState
+    {
+        AlgorithmIndex = AlgorithmIndex,
+        AlgoStates = CaptureAlgorithms()
+    };
 
-        public int ModeIndex => SelectedMode is null ? 0 : Math.Max(Array.IndexOf(Modes, SelectedMode), 0);
-
-        public int? SelectedOutputLength
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(OutputLengthIndex));
-                }
-            }
-        }
-
-        public int OutputLengthIndex => SelectedOutputLength is null ? 0 : Math.Max(Array.IndexOf(OutputLengths, SelectedOutputLength.Value), 0);
-
-        public bool IsModeVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        public bool IsOutputLengthVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        string IViewState.ViewName => "hashView";
-
-        public HashEncryptionViewModel(IViewStateService viewStateService)
-            : base(new Md5Encryption())
-        {
-            _options =
-            [
-                new AlgorithmOption { Name = "MD5", Kind = AlgorithmKind.Md5, Encryption = new Md5Encryption(), OutputLengths = [32, 16] },
-                new AlgorithmOption { Name = "SHA", Kind = AlgorithmKind.Sha, Encryption = new SHAEncrpytion(), Modes = ["SHA1", "SHA256", "SHA384", "SHA512"] },
-                new AlgorithmOption { Name = "SM3", Kind = AlgorithmKind.Sm3, Encryption = new SM3Encryption() }
-            ];
-            Algorithms = _options.Select(o => o.Name).ToArray();
-            _current = _options[0];
-            ApplyCurrentOptions();
-            RestoreIndexes(null, null);
-            viewStateService.Register(this);
-
-            I18nManager.Instance.CultureChanged += (_, _) =>
-            {
-                DisplayTitle = LocalizationRegistry.Get("Hash.Hash_Title");
-                DisplaySubtitle = LocalizationRegistry.Get("Hash.Hash_Subtitle");
-            };
-        }
-
-        private void OnAlgorithmChanged(int index)
-        {
-            if (index < 0 || index >= _options.Length) return;
-            if (!_isRestoring)
-            {
-                SaveCurrentState();
-            }
-            _current = _options[index];
-            _encryption = _current.Encryption;
-            ApplyCurrentOptions();
-            PostRestore(_current, 3);
-        }
-
-        private void PostRestore(AlgorithmOption option, int attempts)
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (_current != option) return;
-                RestoreCurrentState();
-                if (attempts > 1)
-                {
-                    PostRestore(option, attempts - 1);
-                }
-            }, DispatcherPriority.Background);
-        }
-
-        private void ApplyCurrentOptions()
-        {
-            Modes = _current.Modes;
-            OutputLengths = _current.OutputLengths;
-            IsModeVisible = _current.Modes.Length > 0;
-            IsOutputLengthVisible = _current.OutputLengths.Length > 0;
-        }
-
-        private void SaveCurrentState()
-        {
-            _algoStates[_current.Name] = new HashViewState
-            {
-                InputText = InputText,
-                OutputText = OutputText,
-                CaseIndex = CaseIndex,
-                SelectedMode = SelectedMode,
-                SelectedOutputLength = SelectedOutputLength
-            };
-        }
-
-        private void RestoreCurrentState()
-        {
-            if (_algoStates.TryGetValue(_current.Name, out var s))
-            {
-                CaseIndex = s.CaseIndex;
-                RestoreIndexes(s.SelectedMode, s.SelectedOutputLength);
-                InputText = s.InputText;
-                OutputText = s.OutputText;
-            }
-            else
-            {
-                CaseIndex = 0;
-                RestoreIndexes(null, null);
-            }
-        }
-
-        private void RestoreIndexes(string? mode, int? outputLength)
-        {
-            SelectedMode = mode is not null && Modes.Contains(mode) ? mode : Modes.Length > 0 ? Modes[0] : null;
-            SelectedOutputLength = outputLength is not null && OutputLengths.Contains(outputLength.Value) ? outputLength : OutputLengths.Length > 0 ? OutputLengths[0] : null;
-            OnPropertyChanged(nameof(SelectedMode));
-            OnPropertyChanged(nameof(SelectedOutputLength));
-        }
-
-        [RelayCommand]
-        private void Encrypt()
-        {
-            if (string.IsNullOrEmpty(InputText)) return;
-            OutputText = _current.Kind switch
-            {
-                AlgorithmKind.Md5 => _encryption.Encrypt(InputText, Cases[CaseIndex], OutputLengths[OutputLengthIndex]),
-                AlgorithmKind.Sha => _encryption.Encrypt(InputText, Cases[CaseIndex], 0, Modes[ModeIndex]),
-                _ => _encryption.Encrypt(InputText, Cases[CaseIndex], 0)
-            };
-        }
-
-        object IViewState.CaptureState()
-        {
-            SaveCurrentState();
-            return new HashEncryptionViewState
-            {
-                AlgorithmIndex = AlgorithmIndex,
-                AlgoStates = new Dictionary<string, HashViewState>(_algoStates)
-            };
-        }
-
-        void IViewState.RestoreState(object state)
-        {
-            if (state is HashEncryptionViewState s)
-            {
-                _algoStates.Clear();
-                foreach (var kv in s.AlgoStates)
-                {
-                    _algoStates[kv.Key] = kv.Value;
-                }
-                _isRestoring = true;
-                try
-                {
-                    AlgorithmIndex = Math.Clamp(s.AlgorithmIndex, 0, _options.Length - 1);
-                }
-                finally
-                {
-                    _isRestoring = false;
-                }
-                RestoreCurrentState();
-            }
-        }
+    void IViewState.RestoreState(object state)
+    {
+        if (state is HashEncryptionViewState s) RestoreAlgorithms(s.AlgorithmIndex, s.AlgoStates);
     }
 }

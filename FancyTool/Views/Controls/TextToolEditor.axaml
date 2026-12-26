@@ -1,0 +1,23 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:FancyToolAva.ViewModels"
+             xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
+             x:Class="FancyToolAva.Views.Controls.TextToolEditor"
+             x:DataType="vm:TextToolEditorViewModel">
+    <Grid>
+        <TextBox IsVisible="{Binding !IsPreview}" AcceptsReturn="True" TextWrapping="Wrap"
+                 PastingFromClipboard="OnPastingFromClipboard"
+                 Text="{Binding EditableText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+        <ScrollViewer IsVisible="{Binding IsPreview}" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Spacing="{StaticResource StackSpacing}">
+                <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n Common.Hint_TextPreview}" />
+                <WrapPanel>
+                    <Button Margin="0,0,6,4" Content="{lan:I18n Common.Button_CopyAll}" Command="{Binding CopyAllCommand}" />
+                    <Button Margin="0,0,6,4" Content="{lan:I18n Common.Button_ReplaceAllFromClipboard}" Command="{Binding ReplaceAllCommand}" />
+                    <Button Margin="0,0,0,4" Content="{lan:I18n Common.Button_Clear}" Command="{Binding ClearCommand}" />
+                </WrapPanel>
+                <TextBlock Text="{Binding Preview}" TextWrapping="Wrap" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

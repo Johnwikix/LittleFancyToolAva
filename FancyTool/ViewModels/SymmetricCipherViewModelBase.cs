@@ -1,221 +1,141 @@
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Lang.Avalonia;
 using FancyToolAva.Algorithms;
+using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
 using FancyToolAva.Utils;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public abstract partial class SymmetricCipherViewModelBase(INotificationService notifications)
+    : AlgorithmToolViewModelBase<SymmetricCipherViewState>(notifications)
 {
-    public abstract partial class SymmetricCipherViewModelBase : ViewModelBase
+    protected abstract IEncryptionSymmetric Encryption { get; }
+    public abstract string[] Paddings { get; }
+    public abstract int[] KeyLengthOptions { get; }
+    public bool IsKeyLengthSelectable => KeyLengthOptions.Length > 1;
+
+    public string Key
     {
-        protected IEncryptionSymmetric _encryption;
-        protected readonly INotificationService _notificationService;
+        get;
+        set => SetOption(ref field, value ?? string.Empty);
+    } = string.Empty;
 
-        public string InputText
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
+    public string Iv
+    {
+        get;
+        set => SetOption(ref field, value ?? string.Empty);
+    } = string.Empty;
 
-        public string OutputText
+    public string? SelectedPadding
+    {
+        get;
+        set
         {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
+            if (SetChoice(ref field, value, Paddings)) OnPropertyChanged(nameof(PaddingIndex));
+        }
+    }
 
-        public string Key
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
+    public int PaddingIndex => SelectedPadding == null ? 0 : Math.Max(Array.IndexOf(Paddings, SelectedPadding), 0);
 
-        public string Iv
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
+    public int EncryptModeIndex
+    {
+        get;
+        set => SetIndex(ref field, value, 2);
+    }
 
-        public string? SelectedPadding
+    public int OutputTypeIndex
+    {
+        get;
+        set => SetIndex(ref field, value, 2);
+    }
+
+    public int KeyIvTypeIndex
+    {
+        get;
+        set => SetIndex(ref field, value, 3);
+    }
+
+    public int? SelectedKeyLength
+    {
+        get;
+        set
         {
-            get;
-            set
+            if (!SetChoice(ref field, value, KeyLengthOptions)) return;
+            OnPropertyChanged(nameof(KeyLengthIndex));
+            OnPropertyChanged(nameof(KeyBitLength));
+        }
+    }
+
+    public int KeyLengthIndex => SelectedKeyLength.HasValue ? Math.Max(Array.IndexOf(KeyLengthOptions, SelectedKeyLength.Value), 0) : 0;
+    public int KeyBitLength => SelectedKeyLength ?? Encryption.KeyBitLength;
+
+    private string KeyIvType => KeyIvTypeIndex switch
+    {
+        1 => "base64",
+        2 => "hex",
+        _ => "text"
+    };
+
+    protected override void NotifyCommands()
+    {
+        EncryptCommand.NotifyCanExecuteChanged();
+        DecryptCommand.NotifyCanExecuteChanged();
+        GenerateNewKeyCommand.NotifyCanExecuteChanged();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanUseInput))]
+    private Task Encrypt() => TransformAsync(true);
+
+    [RelayCommand(CanExecute = nameof(CanUseOutput))]
+    private Task Decrypt() => TransformAsync(false);
+
+    private Task TransformAsync(bool encrypt)
+    {
+        if (!(encrypt ? CanUseInput() : CanUseOutput())) return Task.CompletedTask;
+        if (Key.Length == 0)
+        {
+            Notifications.ShowWarn(LocalizationRegistry.Get("Encrypt.Msg_KeyMissing"));
+            return Task.CompletedTask;
+        }
+        if (EncryptModeIndex == 1 && Iv.Length == 0)
+        {
+            Notifications.ShowWarn(LocalizationRegistry.Get("Encrypt.Msg_CbcNeedsIv"));
+            return Task.CompletedTask;
+        }
+
+        var encryption = Encryption;
+        string input = encrypt ? InputText : OutputText;
+        string key = Key;
+        string iv = Iv;
+        string padding = Paddings[PaddingIndex];
+        int bits = KeyBitLength;
+        string mode = EncryptModeIndex == 0 ? "ECB" : "CBC";
+        string outputType = OutputTypeIndex == 0 ? "base64" : "hex";
+        string keyIvType = KeyIvType;
+        return RunWorkerAsync(() => encrypt
+            ? encryption.Encrypt(input, key, padding, bits, iv, mode, outputType, keyIvType)
+            : encryption.Decrypt(input, key, padding, bits, iv, mode, outputType, keyIvType),
+            result =>
             {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(PaddingIndex));
-                }
-            }
+                if (encrypt) OutputText = result;
+                else InputText = result;
+            }, encrypt ? "Encrypt.Msg_EncryptFail" : "Encrypt.Msg_DecryptFail");
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRun))]
+    protected void GenerateNewKey()
+    {
+        if (!CanRun()) return;
+        try
+        {
+            string key = ToolMethod.GenerateSymmetricKey(KeyBitLength, KeyIvType);
+            string iv = ToolMethod.GenerateSymmetricKey(Encryption.IvBitLength, KeyIvType);
+            Key = key;
+            Iv = iv;
         }
-
-        public int PaddingIndex => SelectedPadding is null ? 0 : Math.Max(Array.IndexOf(Paddings, SelectedPadding), 0);
-
-        public int EncryptModeIndex
+        catch (Exception ex)
         {
-            get;
-            set
-            {
-                var v = Math.Max(value, 0);
-                if (!SetProperty(ref field, v) && v != value)
-                {
-                    OnPropertyChanged();
-                }
-            }
-        }
-
-        public int OutputTypeIndex
-        {
-            get;
-            set
-            {
-                var v = Math.Max(value, 0);
-                if (!SetProperty(ref field, v) && v != value)
-                {
-                    OnPropertyChanged();
-                }
-            }
-        }
-
-        public int KeyIvTypeIndex
-        {
-            get;
-            set
-            {
-                var v = Math.Max(value, 0);
-                if (!SetProperty(ref field, v) && v != value)
-                {
-                    OnPropertyChanged();
-                }
-            }
-        }
-
-        public string DisplayTitle
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string DisplaySubtitle
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public virtual int? SelectedKeyLength
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(KeyLengthIndex));
-                }
-            }
-        }
-
-        public int KeyLengthIndex => SelectedKeyLength is null ? 0 : Math.Max(Array.IndexOf(KeyLengthOptions, SelectedKeyLength.Value), 0);
-
-        public virtual int[] KeyLengthOptions => [];
-
-        public string[] Algorithms
-        {
-            get;
-            protected set => SetProperty(ref field, value);
-        } = [];
-
-        public virtual int AlgorithmIndex
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnAlgorithmChanged(value);
-                }
-            }
-        }
-
-        public string[] Paddings
-        {
-            get;
-            protected set => SetProperty(ref field, value);
-        } = [];
-
-        public virtual int KeyBitLength => KeyLengthOptions.Length > 0 ? KeyLengthOptions[Math.Clamp(KeyLengthIndex, 0, KeyLengthOptions.Length - 1)] : 0;
-
-        public virtual bool IsKeyLengthSelectable => false;
-
-        protected SymmetricCipherViewModelBase(IEncryptionSymmetric encryption, INotificationService notificationService)
-        {
-            _encryption = encryption;
-            _notificationService = notificationService;
-
-            I18nManager.Instance.CultureChanged += OnCultureChanged;
-        }
-
-        protected abstract (string TitleKey, string SubtitleKey) GetTitleKeys();
-
-        protected virtual void OnAlgorithmChanged(int index)
-        {
-        }
-
-        private void OnCultureChanged(object? sender, EventArgs e)
-        {
-            var (titleKey, subtitleKey) = GetTitleKeys();
-            DisplayTitle = LocalizationRegistry.Get(titleKey);
-            DisplaySubtitle = LocalizationRegistry.Get(subtitleKey);
-        }
-
-        protected void GenerateSymmetricKey()
-        {
-            Key = ToolMethod.GenerateSymmetricKey(KeyBitLength, GetSelectedKeyIvType());
-            Iv = ToolMethod.GenerateSymmetricKey(_encryption.IvBitLength, GetSelectedKeyIvType());
-        }
-
-        protected string GetSelectedKeyIvType() => KeyIvTypeIndex switch
-        {
-            0 => "text",
-            1 => "base64",
-            2 => "hex",
-            _ => "text"
-        };
-
-        [RelayCommand]
-        private void Encrypt()
-        {
-            if (string.IsNullOrEmpty(InputText)) return;
-            try
-            {
-                string[] modes = ["ECB", "CBC"];
-                string[] outputTypes = ["base64", "hex"];
-                OutputText = _encryption.Encrypt(InputText, Key, Paddings[PaddingIndex], _encryption.KeyBitLength, Iv, modes[EncryptModeIndex], outputTypes[OutputTypeIndex], GetSelectedKeyIvType());
-            }
-            catch (Exception ex)
-            {
-                _notificationService.ShowError(LocalizationRegistry.Get("Encrypt.Msg_EncryptFail", ex.Message));
-            }
-        }
-
-        [RelayCommand]
-        private void Decrypt()
-        {
-            if (string.IsNullOrEmpty(OutputText)) return;
-            try
-            {
-                string[] modes = ["ECB", "CBC"];
-                string[] outputTypes = ["base64", "hex"];
-                InputText = _encryption.Decrypt(OutputText, Key, Paddings[PaddingIndex], _encryption.KeyBitLength, Iv, modes[EncryptModeIndex], outputTypes[OutputTypeIndex], GetSelectedKeyIvType());
-            }
-            catch (Exception ex)
-            {
-                _notificationService.ShowError(LocalizationRegistry.Get("Encrypt.Msg_DecryptFail", ex.Message));
-            }
-        }
-
-        [RelayCommand]
-        private void GenerateNewKey()
-        {
-            GenerateSymmetricKey();
+            Notifications.ShowError(LocalizationRegistry.Get("Encrypt.Msg_KeyGenerationFailed", ex.Message));
         }
     }
 }

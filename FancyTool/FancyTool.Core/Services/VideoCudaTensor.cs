@@ -17,10 +17,11 @@ internal sealed class VideoCudaTensor : IDisposable
     {
         try
         {
-            Pixels = Own(new CudaVideoContext(device.TensorRtDeviceId!.Value));
-            using var memory = OrtEnv.Instance().GetEpDevices().First(d => WindowsMlAccelerator.IsTensorRtProvider(d.EpName)
-                && d.EpOptions.Entries.TryGetValue("device_id", out var id) && id == device.TensorRtDeviceId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                .GetMemoryInfo(OrtDeviceMemoryType.DEFAULT);
+            if (device.TensorRtDeviceId is not { } ordinal)
+                throw new NotSupportedException(LocalizationRegistry.Get("VideoTranscode.Sr_VendorGpuRequired"));
+            using var memory = WindowsMlAccelerator.TensorRtMemory(ordinal, OrtDeviceMemoryType.DEFAULT)
+                ?? throw new NotSupportedException(LocalizationRegistry.Get("VideoTranscode.Sr_VendorGpuRequired"));
+            Pixels = Own(new CudaVideoContext(ordinal));
             var allocator = Own(new OrtAllocator(session, memory));
             var input = Own(allocator.Allocate(checked((uint)window * (uint)window * 4)));
             var output = Own(allocator.Allocate(checked((uint)(window - 64) * (uint)(window - 64) * 16)));

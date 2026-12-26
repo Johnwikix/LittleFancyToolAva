@@ -1,5 +1,7 @@
 # Build the isolated MSIX application and its dependencies
 
+> 2026-12-26 补充。默认 MSIX 目录保持原样。显式指定 `ArtifactsPath` 时，DesktopBridge 需根据入口工程元数据修正发布目录。最新隔离构建、真实包和开发配方验证见[发布脚本与安装包复核](../packaging-review-2026-12-26.md)。
+
 > 2026-10-31 更正：本文后段将 `FancyTool.FancyTool` 视为商店包名的判断已被真实商品目录与已购许可实测推翻；实际应为 `SennpaiStudio.---modbus`。见 [ADR 0017](0017-store-package-identity.md)。其余输出隔离及构建依赖决策仍保留。
 
 On 2026-10-16 an actual Debug/x64 build with

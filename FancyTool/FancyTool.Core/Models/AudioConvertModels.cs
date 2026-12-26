@@ -51,6 +51,8 @@ public sealed record AudioProbeInfo(
 
 public sealed class AudioConvertOptions
 {
+    /// <summary>仅在明确允许时替换已存在的输出文件。图形界面的自动命名任务禁用覆盖。</summary>
+    public bool OverwriteOutput { get; set; } = true;
     public AudioConvertFormat Format { get; set; } = AudioConvertFormat.Mp3;
     public int BitrateKbps { get; set; } = 320;
     public AudioBitDepthMode BitDepth { get; set; } = AudioBitDepthMode.Auto;
@@ -67,7 +69,7 @@ public sealed class AudioConvertOptions
     public bool CopyMetadata { get; set; } = true;
 }
 
-public partial class AudioFileItem : ObservableObject
+public partial class AudioFileItem : ObservableObject, IMediaFileItem
 {
     public string FilePath { get; }
     public string FileName => Path.GetFileName(FilePath);
@@ -85,7 +87,12 @@ public partial class AudioFileItem : ObservableObject
     public FileStatus Status
     {
         get => _status;
-        set { if (SetProperty(ref _status, value)) RefreshStatusDisplay(); }
+        set
+        {
+            if (!SetProperty(ref _status, value)) return;
+            RefreshStatusDisplay();
+            RefreshProgressDisplay();
+        }
     }
 
     public string? ErrorMessage

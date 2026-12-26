@@ -1,10 +1,9 @@
-﻿<win:FAAppWindow xmlns="https://github.com/avaloniaui"
+<win:FAAppWindow xmlns="https://github.com/avaloniaui"
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:vm="using:FancyToolAva.ViewModels"
                  xmlns:models="clr-namespace:FancyToolAva.Models;assembly=FancyToolAva"
                  xmlns:views="using:FancyToolAva.Views"
                  xmlns:controls="using:FancyToolAva.Views.Controls"
-                 xmlns:helpers="using:FancyToolAva.Helpers"
                  xmlns:ui="using:FluentAvalonia.UI.Controls"
                  xmlns:win="using:FluentAvalonia.UI.Windowing"
                  xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
@@ -32,33 +31,32 @@
                        Margin="16,0,8,0"
                        VerticalAlignment="Center" />
                 <TextBlock Grid.Column="1"
+                           IsVisible="{Binding !IsStopping}"
                            Text="{lan:I18n App.Title}"
                            VerticalAlignment="Center"
                            FontSize="14"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                <TextBlock Grid.Column="1" VerticalAlignment="Center"
+                           IsVisible="{Binding IsStopping}" Text="{lan:I18n Common.Status_Closing}" />
                 <ContentControl Grid.Column="2" Width="150" />
             </Grid>
 
-            <ui:FANavigationView Grid.Row="1"
+            <ui:FANavigationView x:Name="Sidebar" Grid.Row="1"
                                  IsVisible="{Binding IsWorkspaceEnabled}"
                                  IsEnabled="{Binding IsWorkspaceEnabled}"
                                  PaneDisplayMode="Auto"
                                  IsBackButtonVisible="False"
                                  IsSettingsVisible="False"
                                  OpenPaneLength="220"
-                                 MenuItemsSource="{Binding Pages}"
+                                 MenuItemsSource="{Binding NavigationItems}"
                                  FooterMenuItemsSource="{Binding FooterPages}"
                                  SelectedItem="{Binding SelectedPage, Mode=TwoWay}"
                                  MenuItemTemplate="{StaticResource MenuItemDataTemplate}">
 
                 <ui:FANavigationView.Resources>
-                    <helpers:InverseBoolConverter x:Key="InverseBoolConverter" />
                     <DataTemplate x:Key="MenuItemDataTemplate" DataType="models:PageNavigationItem">
-                        <ui:FANavigationViewItem Content="{Binding Label}"
-                                                  IconSource="{Binding IconSource}"
-                                                   SelectsOnInvoked="{Binding HasChildren, Converter={StaticResource InverseBoolConverter}}"
-                                                   MenuItemsSource="{Binding Children}"
-                                                   IsExpanded="{Binding IsExpanded, Mode=TwoWay}" />
+                        <ui:FANavigationViewItem Content="{Binding Label}" IconSource="{Binding IconSource}"
+                                                 AutomationProperties.Name="{Binding Label}" />
                     </DataTemplate>
                 </ui:FANavigationView.Resources>
 

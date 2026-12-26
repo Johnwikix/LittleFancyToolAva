@@ -1,51 +1,20 @@
-using CommunityToolkit.Mvvm.ComponentModel;
-using FancyToolAva.Algorithms;
+using FancyToolAva.Models.ViewStates;
+using FancyToolAva.Services;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public abstract class AsymmetricCipherViewModelBase(INotificationService notifications)
+    : AlgorithmToolViewModelBase<AsymmetricCipherViewState>(notifications)
 {
-    public abstract partial class AsymmetricCipherViewModelBase : ViewModelBase
+    public string PublicKey
     {
-        protected IEncryptionAsymmetric _encryption;
+        get;
+        set => SetOption(ref field, value ?? string.Empty);
+    } = string.Empty;
 
-        public string InputText
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string OutputText
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string PublicKey
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string PrivateKey
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string DisplayTitle
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string DisplaySubtitle
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        protected AsymmetricCipherViewModelBase(IEncryptionAsymmetric encryption)
-        {
-            _encryption = encryption;
-        }
-    }
+    public string PrivateKey
+    {
+        get;
+        set => SetOption(ref field, value ?? string.Empty);
+    } = string.Empty;
 }

@@ -2,8 +2,9 @@
   <!-- MSIX publishes project references with different global properties from the
        solution build. Keep their outputs separate, including transitive references. -->
   <PropertyGroup Condition="'$(FancyToolMsixBuild)' == 'true'">
-    <BaseIntermediateOutputPath>obj\msix\</BaseIntermediateOutputPath>
-    <BaseOutputPath>bin\msix\</BaseOutputPath>
+    <!-- 指定 ArtifactsPath 时，交给 SDK 按项目名隔离所有中间产物。 -->
+    <BaseIntermediateOutputPath Condition="'$(ArtifactsPath)' == '' and '$(UseArtifactsOutput)' != 'true'">obj\msix\</BaseIntermediateOutputPath>
+    <BaseOutputPath Condition="'$(ArtifactsPath)' == '' and '$(UseArtifactsOutput)' != 'true'">bin\msix\</BaseOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

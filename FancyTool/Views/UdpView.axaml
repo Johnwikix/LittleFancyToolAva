@@ -2,7 +2,6 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FancyToolAva.ViewModels"
              xmlns:controls="using:FancyToolAva.Views.Controls"
-             xmlns:helpers="using:FancyToolAva.Helpers"
              xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -10,344 +9,178 @@
              x:Class="FancyToolAva.Views.UdpView"
              x:DataType="vm:UdpViewModel">
 
-    <UserControl.Resources>
-        <helpers:InverseBoolConverter x:Key="Inv" />
-    </UserControl.Resources>
-
-    <Grid RowDefinitions="Auto,*,Auto"
-          Margin="{StaticResource PageMargin}">
-
-        <controls:ToolPageHeader Grid.Row="0"
-                                 Title="{lan:I18n Udp.Title}"
-                                 Subtitle="{lan:I18n Udp.Subtitle}">
+    <Grid RowDefinitions="Auto,*,Auto" Margin="{StaticResource PageMargin}">
+        <controls:ToolPageHeader Title="{lan:I18n Udp.Title}" Subtitle="{lan:I18n Udp.Subtitle}">
             <controls:ToolPageHeader.Actions>
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="{StaticResource CardSpacing}" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource CardSpacing}">
+                        <RadioButton Content="{lan:I18n LinkTest.Mode_Debug}" GroupName="UdpFunction"
+                                     IsChecked="{Binding FunctionIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=0}" />
+                        <RadioButton Content="{lan:I18n LinkTest.Mode_LinkTest}" GroupName="UdpFunction"
+                                     IsChecked="{Binding FunctionIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=1}" />
+                    </StackPanel>
                     <controls:StatusPill Status="{Binding CurrentSession.ConnectionStatus}"
-                                         Text="{Binding CurrentSession.ConnectionStatus, Converter={StaticResource StatusTextConverter}}"
-                                         Detail="{Binding CurrentSession.StatusDetail}" />
+                                         Text="{Binding CurrentSession.StateText}"
+                                         ToolTip.Tip="{Binding CurrentSession.StatusDetail}"
+                                         IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}" />
                 </StackPanel>
             </controls:ToolPageHeader.Actions>
         </controls:ToolPageHeader>
 
-        <Grid Grid.Row="1" ColumnDefinitions="320,3*" Margin="0,8,0,0">
-
-            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" Margin="0">
-                <StackPanel Spacing="4">
-                    <Border Classes="ToolCard">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n LinkTest.Label_Function}" />
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*">
-                                <RadioButton Grid.Column="0"
-                                             Content="{lan:I18n LinkTest.Mode_Debug}"
-                                             GroupName="UdpFunction"
-                                             IsChecked="{Binding FunctionIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=0}" />
-                                <RadioButton Grid.Column="2"
-                                             Content="{lan:I18n LinkTest.Mode_LinkTest}"
-                                             GroupName="UdpFunction"
-                                             IsChecked="{Binding FunctionIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=1}" />
-                            </Grid>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Classes="ToolCard"
-                            IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Udp.Group_ConnectSettings}" />
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_Session}" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemTemplate="{StaticResource SessionChoiceItemTemplate}"
-                                          SelectionBoxItemTemplate="{StaticResource SessionChoiceBoxTemplate}"
-                                          ItemsSource="{Binding Choices}"
-                                          SelectedItem="{Binding SelectedChoice, Mode=TwoWay}" />
-                            </StackPanel>
-                            <!-- 模式、本地端点与组播地址决定绑定了什么：运行中冻结，否则下拉与头部胶囊会显示与实际 socket 不一致的端点。 -->
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsEnabled="{Binding CurrentSession.IsActive, Converter={StaticResource Inv}}"
+        <Grid Grid.Row="1" ColumnDefinitions="320,*" ColumnSpacing="{StaticResource CardSpacing}" Margin="0,8,0,0">
+            <Border Classes="ToolCard" IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="{StaticResource StackSpacing}">
+                    <StackPanel Spacing="{StaticResource StackSpacing}">
+                        <TextBlock Classes="SectionHeader" Margin="0" Text="{lan:I18n Udp.Label_Session}" />
+                        <ComboBox HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  AutomationProperties.Name="{lan:I18n Udp.Label_Session}"
+                                  ToolTip.Tip="{Binding SelectedChoice.DisplayName}"
+                                  ItemTemplate="{StaticResource SessionChoiceItemTemplate}"
+                                  SelectionBoxItemTemplate="{StaticResource SessionChoiceItemTemplate}"
+                                  ItemsSource="{Binding Choices}"
+                                  SelectedItem="{Binding SelectedChoice, Mode=TwoWay}" />
+                    </StackPanel>
+                    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="{StaticResource StackSpacing}">
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}" IsEnabled="{Binding CurrentSession.CanStart}"
                                   ToolTip.Tip="{lan:I18n Udp.ToolTip_LockedWhileRunning}">
-                                <RadioButton Grid.Column="0"
-                                             Content="{lan:I18n Udp.Mode_Normal}"
-                                             GroupName="UdpMode"
+                                <RadioButton Content="{lan:I18n Udp.Mode_Normal}" GroupName="UdpMode"
                                              IsChecked="{Binding CurrentSession.ModeIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=0}" />
-                                <RadioButton Grid.Column="2"
-                                             Content="{lan:I18n Udp.Mode_Multicast}"
-                                             GroupName="UdpMode"
+                                <RadioButton Grid.Column="1" Content="{lan:I18n Udp.Mode_Multicast}" GroupName="UdpMode"
                                              IsChecked="{Binding CurrentSession.ModeIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=1}" />
                             </Grid>
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsEnabled="{Binding CurrentSession.IsActive, Converter={StaticResource Inv}}"
+                            <Grid ColumnDefinitions="1.4*,*" ColumnSpacing="{StaticResource StackSpacing}" IsEnabled="{Binding CurrentSession.CanStart}"
                                   ToolTip.Tip="{lan:I18n Udp.ToolTip_LockedWhileRunning}">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_LocalAddress}" />
-                                    <TextBox Text="{Binding CurrentSession.LocalAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_LocalAddress}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_LocalAddress}"
+                                             Text="{Binding CurrentSession.LocalAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_LocalPort}" />
-                                    <TextBox Text="{Binding CurrentSession.LocalPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                                </StackPanel>
-                            </Grid>
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsVisible="{Binding CurrentSession.IsMulticast, Converter={StaticResource Inv}}">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_RemoteAddress}" />
-                                    <TextBox Text="{Binding CurrentSession.RemoteAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_RemotePort}" />
-                                    <TextBox Text="{Binding CurrentSession.RemotePort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_LocalPort}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_LocalPort}"
+                                             Text="{Binding CurrentSession.LocalPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
                             </Grid>
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsVisible="{Binding CurrentSession.IsMulticast}">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_MulticastAddress}" />
-                                    <TextBox Text="{Binding CurrentSession.MulticastAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                             IsEnabled="{Binding CurrentSession.IsActive, Converter={StaticResource Inv}}"
-                                             ToolTip.Tip="{lan:I18n Udp.ToolTip_LockedWhileRunning}" />
+                            <Grid ColumnDefinitions="1.4*,*" ColumnSpacing="{StaticResource StackSpacing}" IsVisible="{Binding !CurrentSession.IsMulticast}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_RemoteAddress}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_RemoteAddress}"
+                                             Text="{Binding CurrentSession.RemoteAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_MulticastPort}" />
-                                    <TextBox Text="{Binding CurrentSession.MulticastPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_RemotePort}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_RemotePort}"
+                                             Text="{Binding CurrentSession.RemotePort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
                             </Grid>
-                            <StackPanel Classes="ActionBar">
-                                <Button Command="{Binding CurrentSession.StartCommand}" Classes="Primary" Content="{lan:I18n Common.Button_Start}"
-                                        IsEnabled="{Binding CurrentSession.IsActive, Converter={StaticResource Inv}}" />
-                                <Button Command="{Binding CurrentSession.StopCommand}" Classes="Danger" Content="{lan:I18n Common.Button_Stop}"
-                                        IsEnabled="{Binding CurrentSession.IsActive}" />
-                                <Button Command="{Binding CloseSessionCommand}"
-                                        IsEnabled="{Binding CanCloseSession}"
-                                        Content="{lan:I18n Udp.Button_CloseSession}" />
-                            </StackPanel>
+                            <Grid ColumnDefinitions="1.4*,*" ColumnSpacing="{StaticResource StackSpacing}" IsVisible="{Binding CurrentSession.IsMulticast}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_MulticastAddress}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_MulticastAddress}"
+                                             IsEnabled="{Binding CurrentSession.CanStart}"
+                                             ToolTip.Tip="{lan:I18n Udp.ToolTip_LockedWhileRunning}"
+                                             Text="{Binding CurrentSession.MulticastAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_MulticastPort}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_MulticastPort}"
+                                             Text="{Binding CurrentSession.MulticastPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                            </Grid>
+                            <Expander Header="{lan:I18n Udp.Group_Options}" HorizontalAlignment="Stretch"
+                                      HorizontalContentAlignment="Stretch">
+                                <controls:TerminalSendOptions DataContext="{Binding CurrentSession}" />
+                            </Expander>
                         </StackPanel>
-                    </Border>
-
-                    <Border Classes="ToolCard"
-                            IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n LinkTest.Group_Settings}" />
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*">
-                                <RadioButton Grid.Column="0"
-                                             Content="{lan:I18n LinkTest.Role_Receiver}"
-                                             GroupName="UdpLinkRole"
+                    </ScrollViewer>
+                    <WrapPanel Grid.Row="2">
+                        <Button Command="{Binding CurrentSession.StartCommand}" Classes="Primary" Margin="0,4,8,0"
+                                Content="{lan:I18n Common.Button_Start}" />
+                        <Button Command="{Binding CurrentSession.StopCommand}" Classes="Danger" Margin="0,4,8,0"
+                                Content="{lan:I18n Common.Button_Stop}" />
+                        <Button Command="{Binding CloseSessionCommand}" Margin="0,4,0,0"
+                                Content="{lan:I18n Udp.Button_CloseSession}" />
+                    </WrapPanel>
+                </Grid>
+            </Border>
+            <Border Classes="ToolCard" IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="{StaticResource StackSpacing}">
+                    <TextBlock Classes="SectionHeader" Margin="0" Text="{lan:I18n LinkTest.Group_Settings}" />
+                    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="{StaticResource StackSpacing}" IsEnabled="{Binding !LinkTest.IsRunning}">
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}">
+                                <RadioButton Content="{lan:I18n LinkTest.Role_Receiver}" GroupName="UdpLinkRole"
                                              IsChecked="{Binding LinkRoleIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=0}" />
-                                <RadioButton Grid.Column="2"
-                                             Content="{lan:I18n LinkTest.Role_Sender}"
-                                             GroupName="UdpLinkRole"
+                                <RadioButton Grid.Column="1" Content="{lan:I18n LinkTest.Role_Sender}" GroupName="UdpLinkRole"
                                              IsChecked="{Binding LinkRoleIndex, Mode=TwoWay, Converter={StaticResource IntEq}, ConverterParameter=1}" />
                             </Grid>
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_LocalAddress}" />
-                                    <TextBox Text="{Binding LinkLocalAddress, Mode=TwoWay}" />
+                            <Grid ColumnDefinitions="1.4*,*" ColumnSpacing="{StaticResource StackSpacing}" IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_LocalAddress}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_LocalAddress}"
+                                             Text="{Binding LinkLocalAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_LocalPort}" />
-                                    <TextBox Text="{Binding LinkLocalPort, Mode=TwoWay}" />
-                                </StackPanel>
-                            </Grid>
-                            <TextBlock Classes="Caption"
-                                       IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=0}"
-                                       Text="{lan:I18n LinkTest.Hint_ReceiverEndpoint}" />
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*"
-                                  IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_RemoteAddress}" />
-                                    <TextBox Text="{Binding LinkRemoteAddress, Mode=TwoWay}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_RemotePort}" />
-                                    <TextBox Text="{Binding LinkRemotePort, Mode=TwoWay}" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_LocalPort}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_LocalPort}"
+                                             Text="{Binding LinkLocalPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
                             </Grid>
-                            <TextBlock Classes="Caption"
-                                       IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=1}"
-                                       Text="{lan:I18n LinkTest.Hint_SenderEndpoint}" />
-                            <Grid Classes="FormRow2" ColumnDefinitions="*,12,*">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n LinkTest.Label_Duration}" />
-                                    <NumericUpDown Minimum="1" Maximum="600" Value="{Binding LinkDurationSec, Mode=TwoWay}" />
+                            <Grid ColumnDefinitions="1.4*,*" ColumnSpacing="{StaticResource StackSpacing}" IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_RemoteAddress}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_RemoteAddress}"
+                                             Text="{Binding LinkRemoteAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Classes="FieldLabel" Text="{lan:I18n LinkTest.Label_PacketBytes}" />
-                                    <NumericUpDown Minimum="64" Maximum="1472" Value="{Binding LinkPacketSize, Mode=TwoWay}" />
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Udp.Label_RemotePort}" />
+                                    <TextBox AutomationProperties.Name="{lan:I18n Udp.Label_RemotePort}"
+                                             Text="{Binding LinkRemotePort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
                             </Grid>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n LinkTest.Label_RateMbps}" />
-                                <NumericUpDown Minimum="0" Maximum="10000" Value="{Binding LinkRateMbps, Mode=TwoWay}" />
-                                <TextBlock Classes="Caption" Margin="0,4,0,0" Text="{lan:I18n LinkTest.Hint_RateUnlimited}" />
-                            </StackPanel>
-                            <StackPanel Classes="ActionBar">
-                                <Button Command="{Binding StartLinkTestCommand}" Classes="Primary" Content="{lan:I18n LinkTest.Button_Start}"
-                                        IsEnabled="{Binding LinkTest.IsRunning, Converter={StaticResource Inv}}" />
-                                <Button Command="{Binding StopLinkTestCommand}" Classes="Danger" Content="{lan:I18n Common.Button_Stop}"
-                                        IsEnabled="{Binding LinkTest.IsRunning}" />
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Hint_ReceiverEndpoint}"
+                                       IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=0}" />
+                            <StackPanel Spacing="{StaticResource StackSpacing}" IsVisible="{Binding LinkRoleIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
+                                <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Hint_SenderEndpoint}" />
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_Duration}" />
+                                    <NumericUpDown Minimum="1" Maximum="600" AutomationProperties.Name="{lan:I18n LinkTest.Label_Duration}"
+                                                   Value="{Binding LinkDurationSec, Mode=TwoWay}" />
+                                </StackPanel>
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_PacketBytes}" />
+                                    <NumericUpDown Minimum="64" Maximum="1472" AutomationProperties.Name="{lan:I18n LinkTest.Label_PacketBytes}"
+                                                   Value="{Binding LinkPacketSize, Mode=TwoWay}" />
+                                </StackPanel>
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Label_RateMbps}" />
+                                    <NumericUpDown Minimum="0" Maximum="10000" AutomationProperties.Name="{lan:I18n LinkTest.Label_RateMbps}"
+                                                   Value="{Binding LinkRateMbps, Mode=TwoWay}" />
+                                </StackPanel>
+                                <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n LinkTest.Hint_RateUnlimited}" />
                             </StackPanel>
                         </StackPanel>
-                    </Border>
-
-                    <Border Classes="ToolCard"
-                            IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Udp.Group_Options}" />
-                            <CheckBox Content="{lan:I18n Udp.Option_HexSend}" IsChecked="{Binding CurrentSession.IsHexSend, Mode=TwoWay}" />
-                            <CheckBox Content="{lan:I18n Udp.Option_HexDisplay}" IsChecked="{Binding CurrentSession.IsHexDisplay, Mode=TwoWay}" />
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_PollInterval}" />
-                                <NumericUpDown Minimum="1" Value="{Binding CurrentSession.PollInterval, Mode=TwoWay}" />
-                            </StackPanel>
-                            <CheckBox Content="{lan:I18n Udp.Option_EnableSendCount}" IsChecked="{Binding CurrentSession.EnableSendCount, Mode=TwoWay}" />
-                            <StackPanel Classes="FormRow"
-                                        IsVisible="{Binding CurrentSession.EnableSendCount}">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Udp.Label_SendCount}" />
-                                <NumericUpDown Minimum="1" Maximum="999999"
-                                               Value="{Binding CurrentSession.SendCount, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="ActionBar">
-                                <Button Command="{Binding CurrentSession.StartPollingCommand}"
-                                        Content="{lan:I18n Udp.Button_TimedSend}"
-                                        IsEnabled="{Binding CurrentSession.IsPolling, Converter={StaticResource Inv}}" />
-                                <Button Command="{Binding CurrentSession.StopPollingCommand}"
-                                        Classes="Danger"
-                                        Content="{lan:I18n Common.Button_Stop}"
-                                        IsEnabled="{Binding CurrentSession.IsPolling}" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </ScrollViewer>
-
-            <Grid Grid.Column="1" RowDefinitions="3*,8,2*" Margin="10,0,0,0">
-
-                <Border Grid.Row="0" Classes="ToolCard" Padding="0"
-                        IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
-                    <Grid RowDefinitions="Auto,*,Auto">
-                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,8">
-                            <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n Udp.Group_Log}" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
-                                <ToggleButton Classes="Quiet" Content="{lan:I18n Udp.Button_MergedLog}" IsChecked="{Binding IsMergedLog, Mode=TwoWay}" />
-                                <Button Classes="Quiet" Command="{Binding ClearLogCommand}" Content="{lan:I18n Common.Button_Clear}" />
-                                <Button Classes="Quiet" Command="{Binding SaveLogCommand}" Content="{lan:I18n Udp.Button_SaveData}" />
-                            </StackPanel>
-                        </Grid>
-                        <controls:LogBufferView Grid.Row="1" Margin="12,0,12,0"
-                                                 IsVisible="{Binding IsMergedLog, Converter={StaticResource Inv}}"
-                                                 Entries="{Binding CurrentSession.Log.Entries}" />
-                        <controls:LogBufferView Grid.Row="1" Margin="12,0,12,0"
-                                                 IsVisible="{Binding IsMergedLog}"
-                                                 Entries="{Binding MergedLog.Entries}" />
-                        <Border Grid.Row="2" Background="{DynamicResource SubtleFillColorTertiaryBrush}"
-                                Padding="16,6" Margin="12,0,12,12" CornerRadius="4">
-                            <TextBlock Classes="Caption">
-                                <Run Text="{lan:I18n Udp.Label_BufferUsage}" />
-                                <Run Text="{Binding BufferUsageCount}" />
-                                <Run Text=" / " />
-                                <Run Text="{Binding BufferUsageMax}" />
-                                <Run Text="{lan:I18n Udp.Label_BufferLines}" />
-                            </TextBlock>
-                        </Border>
-                    </Grid>
-                </Border>
-
-                <Border Grid.Row="0" Classes="ToolCard" Padding="0"
-                        IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
-                    <Grid RowDefinitions="Auto,*" Margin="16,12,16,12">
-                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-                            <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n LinkTest.Group_Stats}" />
-                            <TextBlock Classes="Caption" Grid.Column="1" VerticalAlignment="Center"
-                                       Text="{Binding LinkTest.StatusText}" />
-                        </Grid>
-                        <StackPanel Grid.Row="1" Spacing="12" VerticalAlignment="Center">
-                            <StackPanel Spacing="2">
-                                <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_CurrentSpeed}" />
-                                <TextBlock Text="{Binding LinkTest.CurrentSpeedText}"
-                                           FontSize="28" FontWeight="SemiBold"
-                                           FontFamily="{StaticResource MonoFontFamily}" />
-                            </StackPanel>
-                            <Grid ColumnDefinitions="*,12,*,12,*">
-                                <StackPanel Grid.Column="0" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_AvgSpeed}" />
-                                    <TextBlock Text="{Binding LinkTest.AvgSpeedText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_TotalData}" />
-                                    <TextBlock Text="{Binding LinkTest.TotalDataText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="4" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_Elapsed}" />
-                                    <TextBlock Text="{Binding LinkTest.ElapsedText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                            </Grid>
-                            <ProgressBar Minimum="0" Maximum="100"
-                                         Value="{Binding LinkTest.ProgressValue}"
-                                         IsVisible="{Binding LinkTest.IsSender}" />
-                            <Grid ColumnDefinitions="*,12,*,12,*,12,*"
-                                  IsVisible="{Binding LinkTest.HasLossStats}">
-                                <StackPanel Grid.Column="0" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_PacketsSent}" />
-                                    <TextBlock Text="{Binding LinkTest.SentPacketsText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_PacketsReceived}" />
-                                    <TextBlock Text="{Binding LinkTest.ReceivedPacketsText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="4" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_PacketsLost}" />
-                                    <TextBlock Text="{Binding LinkTest.LostPacketsText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="6" Spacing="2">
-                                    <TextBlock Classes="Caption" Text="{lan:I18n LinkTest.Label_LossRate}" />
-                                    <TextBlock Text="{Binding LinkTest.LossRateText}" Classes="Caption"
-                                               FontFamily="{StaticResource MonoFontFamily}" FontSize="{StaticResource MonoFontSize}" />
-                                </StackPanel>
-                            </Grid>
-                        </StackPanel>
-                    </Grid>
-                </Border>
-
-                <Border Grid.Row="2" Classes="ToolCard" Padding="0"
-                        IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}">
-                    <Grid RowDefinitions="Auto,*,Auto">
-                        <TextBlock Grid.Row="0" Classes="SectionHeader" Text="{lan:I18n Udp.Group_Send}" Margin="16,12,16,8" />
-                        <TextBox Grid.Row="1"
-                                 Classes="TerminalInput"
-                                 Margin="16,0,16,8"
-                                 Text="{Binding CurrentSession.SendText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                        <StackPanel Grid.Row="2" Classes="ActionBar" Margin="16,0,16,12">
-                            <Button Command="{Binding SendCommand}" Classes="Primary" Content="{lan:I18n Common.Button_Send}"
-                                    IsEnabled="{Binding CanSend}" />
-                            <CheckBox Content="{lan:I18n Session.Label_SendAllSessions}"
-                                      IsChecked="{Binding SendToAll, Mode=TwoWay}" />
-                        </StackPanel>
-                    </Grid>
-                </Border>
-
-                <Border Grid.Row="2" Classes="ToolCard" Padding="0"
-                        IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
-                    <Grid RowDefinitions="Auto,*,Auto">
-                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,8">
-                            <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n LinkTest.Group_Results}" />
-                            <Button Grid.Column="1" Classes="Quiet" Command="{Binding LinkTest.ClearResultsCommand}"
-                                    Content="{lan:I18n Common.Button_Clear}" />
-                        </Grid>
-                        <TextBox Grid.Row="1"
-                                 Classes="TerminalBoxReadOnly"
-                                 Margin="16,0,16,8"
-                                 Text="{Binding LinkTest.ResultLog}" />
-                    </Grid>
-                </Border>
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Spacing="4">
+                        <TextBlock TextWrapping="Wrap" IsVisible="{Binding HasSessionsToStop}"
+                                   Text="{lan:I18n LinkTest.Hint_StopSessions}" />
+                        <WrapPanel>
+                            <Button Classes="Primary" Margin="0,4,8,0" Content="{lan:I18n LinkTest.Button_Start}"
+                                    Command="{Binding StartLinkTestCommand}" IsEnabled="{Binding !LinkTest.IsRunning}" />
+                            <Button Classes="Danger" Margin="0,4,0,0" Content="{lan:I18n Common.Button_Stop}"
+                                    Command="{Binding StopLinkTestCommand}" IsEnabled="{Binding LinkTest.IsRunning}" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Grid>
+            </Border>
+            <controls:TerminalWorkspace Grid.Column="1" IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}" />
+            <Grid Grid.Column="1" IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=1}">
+                <controls:LinkTestWorkspace DataContext="{Binding LinkTest}" />
             </Grid>
         </Grid>
 
-        <controls:TerminalStatusBar Grid.Row="2"
+        <controls:TerminalStatusBar Grid.Row="2" IsVisible="{Binding FunctionIndex, Converter={StaticResource IntEq}, ConverterParameter=0}"
                                     Margin="0,10,0,0"
                                     RxCount="{Binding CurrentSession.RxCount}"
                                     TxCount="{Binding CurrentSession.TxCount}"

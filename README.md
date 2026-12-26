@@ -46,31 +46,33 @@
 
 </div>
 
-MSIX 版需要有效正式许可或尚未到期的 Store 试用许可；试用到期、许可无效或验证失败时，全部工具锁定。试用到期提供购买入口，验证异常显示具体原因；设置页可查看授权状态及试用到期时间。运行中授权失效会结束工具会话并重新进入授权页，未完成的输出可能不完整。非 MSIX 的 Windows 与 Linux 发布完全解锁。详见 [授权策略](FancyTool/docs/adr/0016-msix-application-license.md)。
+MSIX 版启动时需要有效的正式许可或尚未到期的 Store 试用许可。首次验证失败时工具保持锁定。已确认的许可在同一进程中遇到临时查询故障时保留，试用到期时间不延长。明确撤权或试用到期时，应用锁定窗口，停止任务并重新进入授权页。非 MSIX 的 Windows 和 Linux 发行版无需 Store 许可。详见[授权策略](FancyTool/docs/adr/0016-msix-application-license.md)和[临时故障处理](FancyTool/docs/adr/0020-license-transient-failure-retention.md)。
 
 <br>
 
 ## 🌟 核心功能
 
+在首页按工具名、用途或格式搜索，按 Enter 打开首项，用 Esc 清空搜索。分类浏览和搜索不会启动后台通信、下载模型或生成密钥。首次打开工具后，切换页面可保留当前会话。
+
 ### 🛰️ 通信调试
 
-- 🛰️ **串口调试**：基于 `System.IO.Ports` 的串口收发与调试
-- 🌐 **TCP 服务器**：TCP 服务端调试工具，支持连接管理；附加链路测试（独立模式）测环回/局域网 TCP 带宽
-- 📡 **UDP 通信**：UDP 收发调试，支持十六进制 / ASCII 切换；附加链路测试（独立模式）测 UDP 带宽与丢包率
+- 串口、TCP 和 UDP 支持多个会话，可单独查看日志或合并显示。暂停滚动时仍会接收和记录数据。
+- TCP 可作服务器或客户端。服务器支持向选中的客户端发送数据，取消选择后恢复广播。UDP 支持单播和组播。
+- TCP / UDP 链路测试用于测量带宽，UDP 同时记录丢包。开始测试会停止同页活动中的调试会话。
 
 ### 🔐 加解密与编码
 
 - 🔒 **对称加密**：DES、AES、SM4（国密）字符串加解密
 - 🔑 **非对称加密**：RSA、SM2（国密）密钥对生成与加解密
 - #️⃣ **哈希计算**：MD5、SHA 系列、SM3（国密）摘要
-- 🅱️ **Base64 编解码**：文本 Base64 编码 / 解码
+- 🅱️ **Base64 编解码**支持 UTF-8 文本。长文本提供预览，复制和转换使用完整内容。
 
 ### 🗂️ 文件与图片工具
 
-- 📁 **文件夹比较**：对比两个目录的内容与文件差异（按相对路径、SHA-256 哈希、音乐标题匹配）
-- 🔐 **文件加解密**：批量的文件级加密 / 解密操作，支持进度跟踪
-- 🖼️ **图片转 Base64**：将图片转换为 Base64 编码字符串
-- 🖼️ **图片转换**：图片格式批量转换（jpg / png / bmp / webp / tiff / dds / jxl / heic / ico，基于 SkiaSharp）
+- 📁 **文件夹比较**按相对路径配对，可核对 SHA-256 和音乐标题。读取失败会单独列出。
+- 🔐 **文件加解密**支持批量 AES 加密和解密。首次用新生成或编辑过的密钥加密时，可选择先导出密钥及 IV，或确认已备份。请将明文 JSON 与加密文件分开保管。退出应用会丢弃文件密钥。
+- 🖼️ **图片与 Base64**支持双向转换。预览可能按比例缩小，保存图片时保留原始分辨率。
+- 🖼️ **图片转换**支持 JPEG、PNG、BMP、WebP、TIFF、DDS、JXL、ICO、GIF 和 Windows 上的 HEIC 输出。动画输入只转换首帧。文件加解密和图片队列均可拖入文件或目录，取消或部分失败后可只重试未完成项。
 
 图片超分提供 RealESRGAN x4plus、x4plus anime、general x4v3 和 ClearReality V1 四款模型，支持 2× / 4×，默认使用 ClearReality。已移除采用非商业许可的模型；旧版本中选择这些模型的设置会回退到 ClearReality，其他模型选择和有效倍率保持不变。详见[模型移除决策](FancyTool/docs/adr/0015-remove-noncommercial-image-models.md)。
 
@@ -78,7 +80,7 @@ MSIX 版需要有效正式许可或尚未到期的 Store 试用许可；试用�
 
 ### 🎬 视频转码
 
-视频转码基于进程内 FFmpeg（随应用分发的 GPL shared 库），批量转换常见容器 × 视频/音频编码组合，支持 GIF 导出；“滤镜”与“画质”页提供以下增强能力：
+视频转码基于进程内 FFmpeg，支持批量转换、单独剪辑与 GIF 导出。帧率上限模式保留较低的源帧率。固定帧率模式按指定节奏输出。
 
 拼接模式：勾选后按列表顺序把多个视频合并为一个文件，用每行的 ↑↓ 按钮调整顺序，每段可设置循环次数（该片段在成片中重复几次）并保留各自的裁剪范围。分辨率不一致的片段以第一个视频为基准等比缩放并加黑边，帧率保留各段原始时间戳；一次编码完成输出（无中间文件）。拼接模式下 AI 超分与插帧不可用。设计见 [ADR 0018](FancyTool/docs/adr/0018-concat-mode.md)。
 
@@ -100,45 +102,47 @@ NVIDIA 光流使用 `fruc_vulkan`，要求驱动暴露 `VK_NV_optical_flow` 等�
 
 ### ⌨️ 命令行（CLI）
 
-GUI 的全部工具能力同时提供命令行入口 `fancy-tool`，与图形界面共用同一套服务实现（`FancyTool.Core`）：对称 / 非对称加密与密钥生成、哈希、Base64、文件批量加解密与文件夹比较、图片 Base64 / 格式转换 / 超分、视频探测 / 预览 / 转码 / 拼接、音频探测与转换、串口、TCP / UDP 调试与带宽丢包测试、模型管理，共 18 个命令组、56 条命令，每条都自带 `-help`。
+`fancy-tool` 与桌面应用共用 `FancyTool.Core`。18 个命令组、56 条命令涵盖文本、文件、图片、音视频、通信调试、模型管理和技能安装。使用 `--help` 查看命令和示例。
 
 ```powershell
 fancy-tool --help                  # 命令组索引
 fancy-tool video transcode -help   # 单命令选项与示例
-fancy-tool aes keygen --key-length 256 --key-type hex
-fancy-tool file encrypt -i D:\music\a.flac --key-file D:\keys\a.json --out-dir D:\out
+fancy-tool file keygen --key-length 256 --key-type hex -o key-iv.json
+fancy-tool file encrypt -i report.pdf --key-file key-iv.json --out-dir out
 ```
 
 进度写 stderr、结果写 stdout，`--json` 输出机器可读结果，`-lang zh|en` 切换帮助语言。批处理语义（可重复 `-i`、`--out-dir`、失败明细）与 GUI 一致，`file keygen` 生成的密钥文件在 GUI 与 CLI 之间互通。
 
-安装 MSIX 或 Inno 安装包后可直接输入 `fancy-tool`：前者注册 Windows 应用执行别名，后者把 `cli` 目录追加到当前用户的 PATH。GUI 首次启动会询问是否把用法写入本机 `%USERPROFILE%\.qoder-cn\skills\fancy-tool\SKILL.md` 与用户级 `AGENTS.md`（只写受管区块，不动已有内容），之后可用 `fancy-tool skill install | print | uninstall` 刷新或移除。设计与验证见 [CLI 与技能安装记录](FancyTool/docs/adr/0021-cli-project-core-extraction-and-skill-install.md)。
+MSIX 注册 `fancy-tool.exe` 执行别名，Inno 安装器将 `cli` 目录追加到当前用户的 PATH。首次启动可选择跳过，或为 Claude Code、Cursor、Gemini CLI、Codex、GitHub Copilot CLI 和 Qoder 安装技能。只有选中附加项或使用 `--agents-md` 才会更新 `~/.qoder-cn/AGENTS.md` 中的受管区段。单独安装可用 `fancy-tool skill install --agent codex`。详见 [CLI 验证和文件保护](FancyTool/docs/cli-review-2026-12-26.md)。
 
 ## 📊 功能矩阵
 
 | 类别 | 工具 | 说明 | 算法 / 实现 | 主要依赖 |
 | :--- | :--- | :--- | :--- | :--- |
 | 通信 | 串口调试 | 串口收发与调试 | `System.IO.Ports` | System.IO.Ports |
-| 通信 | TCP 服务器 | TCP 服务端调试 + 链路测试（TCP 带宽） | `TcpListener` / `Socket` | .NET BCL |
+| 通信 | TCP 调试 | 服务端、客户端和带宽测试 | `TcpListener` / `Socket` | .NET BCL |
 | 通信 | UDP 通信 | UDP 收发调试 + 链路测试（带宽与丢包率） | `UdpClient` | .NET BCL |
-| 对称加密 | DES | DES 加解密 | DES | BouncyCastle.Cryptography |
-| 对称加密 | AES | AES 加解密 | AES | BouncyCastle.Cryptography |
+| 对称加密 | DES | DES 加解密 | DES | .NET System.Security.Cryptography |
+| 对称加密 | AES | AES 加解密 | AES | .NET System.Security.Cryptography |
 | 对称加密 | SM4 | SM4 国密加解密 | SM4 | BouncyCastle.Cryptography |
-| 非对称加密 | RSA | RSA 加解密 | RSA | BouncyCastle.Cryptography |
+| 非对称加密 | RSA | RSA 加解密 | RSA | .NET System.Security.Cryptography |
 | 非对称加密 | SM2 | SM2 国密加解密 | SM2 | BouncyCastle.Cryptography |
-| 哈希 | MD5 | MD5 摘要 | MD5 | BouncyCastle.Cryptography |
-| 哈希 | SHA | SHA-1/256/384/512 | SHA 系列 | BouncyCastle.Cryptography |
+| 哈希 | MD5 | MD5 摘要 | MD5 | .NET System.Security.Cryptography |
+| 哈希 | SHA | SHA-1/256/384/512 | SHA 系列 | .NET System.Security.Cryptography |
 | 哈希 | SM3 | SM3 国密摘要 | SM3 | BouncyCastle.Cryptography |
 | 编码 | Base64 | 文本编解码 | Base64 | .NET BCL |
 | 文件 | 文件夹比较 | 两个目录差异对比 | SHA-256 哈希 / 音乐标题 | .NET BCL / ATL |
-| 文件 | 文件加解密 | 文件级加密 / 解密 | AES / SM4 等（可扩展） | BouncyCastle.Cryptography |
-| 图片 | 图片转 Base64 | 图片 → Base64 | 字节流编码 | .NET BCL |
-| 图片 | 图片转换 | 图片格式批量转换（jpg / png / bmp / webp / tiff / dds / jxl / heic / ico） | SKBitmap 解码 + 多格式编码 + ICO 多尺寸封装 | SkiaSharp |
+| 文件 | 文件加解密 | 批量加密和解密 | AES 流式读写 | .NET BCL |
+| 图片 | 图片与 Base64 | 双向转换、预览 | PNG、Base64 | .NET BCL / SkiaSharp |
+| 图片 | 图片转换 | 多格式输出、降采样、首帧转换 | 像素解码、缩放和编码 | SkiaSharp / FFmpeg / Windows HEIC |
 | 图片 | 图片超分 | AI 图片超分辨率（2× / 4×，GPU 加速） | RealESRGAN / ClearReality 等（ONNX 推理） | ONNX Runtime / Windows ML |
 | 音视频 | 视频转码 | 批量视频转码、拼接（顺序调整 + 每段循环次数）与 GIF 导出，支持 HDR 输出、AI 超分与插帧 | FFmpeg 滤镜图 + 显存管线（NVDEC/NVENC）+ 超分/插帧模型 | FFmpeg.AutoGen / ONNX Runtime |
 | 音视频 | 音频转码 | 批量音频转换与 DSP 升频（最高 192 kHz） | FFmpeg 编码 + 托管 DSP 升采样 | FFmpeg.AutoGen |
-| 命令行 | `fancy-tool` | GUI 全部功能的 CLI（19 组 / 58 命令，逐条 `-help`），MSIX 执行别名与安装包 PATH 可直接调用，用法可写入本机技能 / `AGENTS.md` | 复用 `FancyTool.Core` 同一服务实现 | .NET BCL / FFmpeg.AutoGen / ONNX Runtime |
+| 命令行 | `fancy-tool` | 18 组、56 条命令 | `FancyTool.Core` | .NET BCL / FFmpeg / Windows ML 或 ONNX Runtime |
 
 ## 🖼️ 软件截图
+
+以下为历史版本截图。新版首页、批处理和通信页面的验证范围见[桌面复核记录](FancyTool/docs/fancy-review-2026-12-26.md)。
 
 <img src="FancyTool/docs/img/zh/1.png" width="50%"><img src="FancyTool/docs/img/zh/2.png" width="50%">
 <img src="FancyTool/docs/img/zh/3.png" width="50%"><img src="FancyTool/docs/img/zh/4.png" width="50%">
@@ -156,26 +160,26 @@ fancy-tool file encrypt -i D:\music\a.flac --key-file D:\keys\a.json --out-dir D
 - **MVVM**：`CommunityToolkit.Mvvm`（`[ObservableProperty]` / `[RelayCommand]` 源生成）
 - **依赖注入**：`Microsoft.Extensions.DependencyInjection` 容器统一管理 Services、ViewModels、Algorithms（`AddSingleton` / `AddTransient` / `AddKeyedSingleton`），在 `App.axaml.cs` 中配置
 - **导航**：`NavigationFactory` 实现 `IFANavigationPageFactory`，通过 `FAFrame.NavigateFromObject` 跳转；`IViewLifecycle` 钩子在进入 / 离开页面时调度 ViewModel 生命周期
-- **状态持久化**：`IViewStateService` 序列化各工具页面状态；`AppPreferences` 持久化主题、动画、阴影、通知位置等设置；`ApplicationHostService` 在启动时 `LoadState` / `LoadViewStates`，退出时 `SaveState`
-- **日志**：`Serilog` 4 + `Serilog.Extensions.Logging` 桥接 `Microsoft.Extensions.Logging`；按天滚动写入 `{AppBaseDirectory}\logs\tool-.log`，单文件上限 50 MB，保留 30 天
-- **稳定性**：`Program.cs` 注册 `AppDomain.UnhandledException` 与 `TaskScheduler.UnobservedTaskException`；启动失败时通过 `MessageBoxW` 兜底提示
-- **发布**：自包含 NativeAOT 发布（`csproj` 默认 `PublishAot=true`；FFmpeg shared 库以静态 P/Invoke 绑定随应用分发，兼容 AOT）；MSIX 打包路径使用托管发布（`FancyToolMsixBuild=true` 时 `PublishAot=false`，入口工程需要普通 apphost）；CLI 固定为托管自包含，发布到输出目录下的 `cli` 子目录，MSIX 用第二个 Application + 应用执行别名携带，Inno 安装包把 `cli` 追加进当前用户 PATH；`FolderProfile.pubxml` 提供 `SelfContained` + `PublishSingleFile` 文件夹发布；`FancyTool` 目录提供两个 PowerShell 脚本作为入口——`publish-win.ps1`（Windows x64 自包含 NativeAOT 发布，随后发布 CLI，`-SkipCli` 可跳过）与 `publish-linux-deb.ps1`（基于 `Packaging.Targets` 的 `.deb` 打包，暂不含 CLI），均封装了 `dotnet` 子进程调用
+- `IViewStateService` 按需恢复页面设置。`ApplicationHostService` 退出前捕获已打开工具的状态，同时保留尚未访问的页面。
+- `Serilog` 通过 `Microsoft.Extensions.Logging` 写入应用数据目录的 `logs` 子目录。
+- `Program.cs` 捕获启动异常并返回非零退出码，Windows 上可显示系统错误框。
+- Windows 独立版默认使用自包含 NativeAOT。MSIX 使用 `FancyToolMsixBuild=true` 切换为托管发布。CLI 使用托管自包含发布，Windows 版放在 `cli` 子目录，Linux 版独立发布。
 
 ## 🛠️ 构建
 
 ### 前置条件
 
 - [.NET 11 SDK](https://dotnet.microsoft.com/)（仓库不再提供 `global.json`，默认使用本机已安装的最高版本 SDK；CI 建议显式安装 11.0.100 固定版本）
-- Windows 10 19041 或更高版本
+- 推荐 Windows 10 19041 或更高版本。Inno 与 MSIX 安装包的系统下限为 18362。
 - Linux x64（如 Ubuntu 22.04+，需安装 `.deb` 运行时依赖）
 - 推荐使用 Visual Studio 2026
 
 ### 从源码构建
 
-`FancyTool` 目录提供 PowerShell 构建脚本（默认 `Release` / `win-x64`，NativeAOT 随 `csproj` 默认启用）：
+请在仓库根目录运行。先按目标平台获取并校验 FFmpeg 库，缺少任一依赖会导致构建报错 `FT1001`。跨平台打包可指定 `-Platform all`。
 
 ```powershell
-# Windows PowerShell 5.1+ 或 PowerShell 7+
+pwsh -File ./FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform win
 pwsh -File .\FancyTool\publish-win.ps1
 ```
 
@@ -189,14 +193,14 @@ pwsh -File .\FancyTool\publish-win.ps1 -Configuration Debug -Output .\out\debug
 pwsh -File .\FancyTool\publish-win.ps1 -SkipCli
 ```
 
-产物默认位于 `bin\Release\net11.0-windows10.0.19041.0\win-x64\publish\win-x64\`，直接运行 `FancyToolAva.exe` 即可。CLI 走同一配置发布，指定 `-Output` 时落在其下的 `cli\fancy-tool.exe`，MSIX 目标则固定发布到 `$(PublishDir)cli`。
+Windows 默认发行目录为 `FancyTool/bin/Release/net11.0-windows10.0.19041.0/win-x64/publish`。运行 `FancyToolAva.exe` 或 `cli/fancy-tool.exe`。使用 `-Output` 自定义发布目录，用 `-ArtifactsPath` 隔离中间产物。
 
 ### 调试运行
 
 脚本外如需快速迭代，可使用 dotnet CLI 直接启动：
 
 ```bash
-dotnet run -c Debug
+dotnet run --project FancyTool/FancyToolAva.csproj -c Debug
 
 # 命令行版本
 dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video\sample.mkv
@@ -204,11 +208,15 @@ dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video
 
 ### 跨平台分发
 
-- Linux x64 `.deb` 包：在 `FancyTool` 目录执行 `pwsh -File .\publish-linux-deb.ps1`，产物落在 `FancyTool\dist\`；脚本未覆盖 `PublishAot`，跨平台交叉 AOT 需要目标平台工具链，可用 `-p:PublishAot=false` 回退托管自包含
+- Linux x64 先执行 `pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform linux`，再执行 `pwsh -File FancyTool/publish-linux-deb.ps1`。在 Linux 上默认发布 NativeAOT，从 Windows 交叉打包时追加 `-Managed`。`.deb` 仅包含桌面应用。正式打包时使用 `-Maintainer` 或环境变量 `FANCYTOOL_DEB_MAINTAINER` 提供“名称 <邮箱>”，未提供时沿用示例地址并提示。
 - Windows MSIX 包：通过 `FancyToolAva.Msix` 项目打包（`FancyToolMsixBuild=true` 时使用独立输出目录 `bin/msix` / `obj/msix`），图标重采样脚本位于 `FancyToolAva.Msix/generate-msix-icons.ps1`；清单的第二个 Application 把 `cli\fancy-tool.exe` 注册为应用执行别名 `fancy-tool.exe`，安装后命令行可直接调用；生成与验证方式见 [ADR 0009](FancyTool/docs/adr/0009-msix-entry-point-output-metadata.md) 与 [ADR 0021](FancyTool/docs/adr/0021-cli-project-core-extraction-and-skill-install.md)
-- 任意 RID 自包含发布：`dotnet publish -c Release -r <RID> -p:PublishSelfContained=true`（亦可经由 `Properties\PublishProfiles\FolderProfile.pubxml`：`dotnet publish -c Release -p:PublishProfile=FolderProfile`）
+- 独立发布 Linux CLI 可用 `dotnet publish FancyTool/FancyTool.Cli -c Release -r linux-x64 --self-contained true`。
 
-> ⚠️ **注意**：Linux 版本未充分验证，可能存在兼容性问题。
+> Linux 版已验证托管交叉打包及包内文件。Linux 真机安装、桌面运行和原生发布仍需实测。详见[打包记录](FancyTool/docs/packaging-review-2026-12-26.md)。
+
+### 回归验证
+
+在仓库根目录运行 `pwsh -File FancyTool/_tools/DesktopSmokeTest/Test-Resources.ps1 -CheckChanges` 检查双语文案与本次变更的行尾。桌面、原生发布、通信、媒体和 CLI 的复现命令见[验证索引](FancyTool/docs/fancy-review-2026-12-26.md)。
 
 ## 💖 依赖与致谢
 
@@ -226,7 +234,7 @@ dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video
 | [Serilog](https://serilog.net/) | 结构化日志 | Apache-2.0 |
 | [Serilog.Extensions.Logging](https://github.com/serilog/serilog-extensions-logging) | Serilog ↔ MEL 桥接 | Apache-2.0 |
 | [Serilog.Sinks.File](https://github.com/serilog/serilog-sinks-file) | 文件日志输出 | Apache-2.0 |
-| [BouncyCastle.Cryptography](https://www.bouncycastle.org/csharp/) | 加密算法（AES / DES / RSA / SM2 / SM3 / SM4 / SHA / MD5） | MIT |
+| [BouncyCastle.Cryptography](https://www.bouncycastle.org/csharp/) | SM2、SM3、SM4 | MIT |
 | [z440.atl.core](https://github.com/Zeugma440/atldotnet) | 音频元数据（音乐标题提取） | MIT |
 | [System.IO.Ports](https://learn.microsoft.com/dotnet/api/system.io.ports) | 串口通信 | MIT |
 | [Lang.Avalonia](https://github.com/avaloniaui/avalonia) | 多语言运行时（`I18nManager` / `lan:I18n`） | MIT |
@@ -251,11 +259,11 @@ GPLv3 对应源码：FFmpeg 源码（提交 [5cb9fcd211](https://github.com/FFmp
 
 应用程序数据存储位置：
 
-- 偏好与日志目录：`%LocalAppData%\FancyTool\`（MSIX 下由系统重定向到包内的 LocalCache，Linux 等价于 `~/.local/share/fancy-tool/`）
-- 日志子目录：`logs\`，按天滚动，单文件 ≤ 50 MB，保留 30 天
-- 工具页面状态：通过 `IViewStateService` 在应用退出时序列化，启动时还原
-- 应用偏好：由 `AppPreferences` 管理
-- **模型目录**：设置页「模型管理」可选择统一模型根目录（重启生效，可打开目录或恢复默认）。图像超分模型在首次启动时**自动从 HuggingFace 后台下载**（国内走 `hf-mirror.com`，失败回退官方源），下载一次后离线可用；RIFE 插帧模型（`Interpolation` 子目录）按固定版本 + SHA-256 校验按需下载；视频超分模型（`VideoSr` 子目录）随应用分发，可离线校验
+- Windows 数据目录为 `%LocalAppData%\FancyTool\`，MSIX 由系统重定向到包内 LocalCache。Linux 使用 `SpecialFolder.ApplicationData` 下的 `fancy-tool`，通常为 `~/.config/fancy-tool/`。`FANCYTOOL_DATA_DIRECTORY` 可以指定独立数据目录。
+- `logs` 按日期和大小滚动，单文件阈值 50 MiB，最多保留 30 个文件。
+- `preferences.json` 保存应用偏好，`view-states.json` 保存工具选项。新安装默认不保存文本工具的输入、密钥或通信发送内容。旧版已保存输入会沿用原选择。开启保留会在本机以明文保存，关闭会清除已保存的输入。文件加密的密钥和 IV 始终需要单独导出。
+- 多个实例同时使用时，旧窗口不会覆盖其他实例已保存的新配置。请在最近一次保存设置的窗口中继续修改。
+- 设置页可切换模型目录。迁移按清单与 SHA-256 校验文件，保存成功后自动生效。同名的个人文件不会被当成模型删除。首次使用图片超分时下载所选模型。RIFE 插帧模型按需下载至 `Interpolation`，随应用提供的视频超分模型可离线校验并安装到 `VideoSr`。
   - 海外/高级用户可通过设置系统环境变量 `HF_ENDPOINT` 自定义镜像站
   - 旧版本若把 `preferences.json` 放在 EXE 旁，首次启动会自动迁移到 `%LocalAppData%\FancyTool\`
 

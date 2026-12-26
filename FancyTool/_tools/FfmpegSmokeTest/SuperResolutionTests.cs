@@ -27,6 +27,18 @@ internal static partial class Program
     private static int RunSuperResolutionCases(string source, string workDir, string[] args)
     {
         ffmpeg.av_log_set_level(ffmpeg.AV_LOG_ERROR);
+#if WINDOWS
+        // 保留当前 EP 的设备编号来源，驱动升级后无需猜测 device_id 键是否存在。
+        WindowsMlAccelerator.CanUseGpuPixels(default);
+        foreach (var ep in Microsoft.ML.OnnxRuntime.OrtEnv.Instance().GetEpDevices()
+            .Where(device => WindowsMlAccelerator.IsTensorRtProvider(device.EpName)))
+        {
+            ep.EpOptions.Entries.TryGetValue("device_id", out var option);
+            using var memory = ep.GetMemoryInfo(Microsoft.ML.OnnxRuntime.OrtDeviceMemoryType.DEFAULT);
+            Console.WriteLine($"PROVIDER {ep.EpName}, options=[{string.Join(", ", ep.EpOptions.Entries.Keys)}], " +
+                $"device_id={option ?? "null"}, default={memory?.Name}/{memory?.Id}, selected={WindowsMlAccelerator.TensorRtDeviceId(ep)}");
+        }
+#endif
         using var http = new HttpClient();
         var downloader = new ModelDownloadService(http, NullLogger<ModelDownloadService>.Instance);
         using var sr = new VideoSuperResolutionService(downloader, NullLogger<VideoSuperResolutionService>.Instance,
@@ -191,7 +203,7 @@ internal static partial class Program
                 throw new InvalidOperationException("Cancellation ignored");
             }
             catch (OperationCanceledException) { }
-            if (File.Exists(output) || File.Exists(Path.ChangeExtension(output, "tmp.mp4"))) throw new InvalidOperationException("Canceled output was retained");
+            if (File.Exists(output) || Directory.EnumerateFiles(workDir, ".ft-*.tmp*").Any()) throw new InvalidOperationException("Canceled output was retained");
         });
         RunExtra("exclusive lease cancellation, reuse after cancellation and early 4x size guard", () =>
         {

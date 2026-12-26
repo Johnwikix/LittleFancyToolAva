@@ -5,8 +5,17 @@ namespace FancyToolAva.Utils;
 /// 路径必须在并行执行前统一规划（串行完成 File.Exists 探测与同名去重），
 /// 并行执行期各任务只写自己预分到的路径，杜绝并发同名/临时文件竞态。
 /// </summary>
-public static class OutputPathPlanner
+public sealed class OutputPathPlanner
 {
+    private sealed class DirectoryPlan
+    {
+        public HashSet<string> Names { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> NextSuffix { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private readonly Dictionary<string, DirectoryPlan> _directories = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     /// <summary>
     /// 指定输出目录时解析单个文件的输出目录：文件夹添加的文件按其相对根目录的路径
     /// 镜像重建子目录；单独添加（无根目录）或已不在根目录下的文件平铺到输出根目录。
@@ -17,7 +26,8 @@ public static class OutputPathPlanner
         string sourceDir = Path.GetDirectoryName(filePath) ?? string.Empty;
         if (sourceDir.Length == 0) return outputFolder;
         string rel = Path.GetRelativePath(rootFolder, sourceDir);
-        if (rel.Length == 0 || rel == "." || rel.StartsWith("..", StringComparison.Ordinal))
+        if (rel.Length == 0 || rel == "." || Path.IsPathRooted(rel) || rel == ".." ||
+            rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             return outputFolder;
         return Path.Combine(outputFolder, rel);
     }
@@ -26,23 +36,36 @@ public static class OutputPathPlanner
     /// 规划一个批内唯一的输出路径：同名候选按 _1、_2 递增避让批内已占用名字与磁盘上
     /// 已存在的文件（与历史上逐文件执行时的 GetOutputPath 行为一致），并创建目标目录。
     /// </summary>
-    /// <param name="taken">批内已占用文件名，键为目录（大小写不敏感）。</param>
-    public static string PlanUniquePath(string folder, string stem, string ext, bool addSuffix,
-        Dictionary<string, HashSet<string>> taken)
+    public string PlanUniquePath(string folder, string stem, string ext, bool addSuffix,
+        CancellationToken cancellationToken = default)
     {
-        Directory.CreateDirectory(folder);
-        if (!taken.TryGetValue(folder, out HashSet<string>? used))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_directories.TryGetValue(folder, out var plan))
         {
-            used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            taken[folder] = used;
+            Directory.CreateDirectory(folder);
+            plan = new DirectoryPlan();
+            _directories.Add(folder, plan);
         }
 
         string baseName = addSuffix ? stem + "_output" : stem;
-        string candidate = baseName + ext;
-        int i = 0;
-        while (used.Contains(candidate) || File.Exists(Path.Combine(folder, candidate)))
-            candidate = $"{baseName}_{++i}{ext}";
-        used.Add(candidate);
-        return Path.Combine(folder, candidate);
+        string original = baseName + ext;
+        // 按原始文件名记住上次后缀。仍要检查候选名，批内可能另有名为 x_1 的输入。
+        plan.NextSuffix.TryGetValue(original, out int suffix);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string candidate = suffix == 0 ? original : $"{baseName}_{suffix}{ext}";
+            if (!plan.Names.Contains(candidate))
+            {
+                string path = Path.Combine(folder, candidate);
+                if (!Path.Exists(path))
+                {
+                    plan.Names.Add(candidate);
+                    if (suffix > 0) plan.NextSuffix[original] = suffix + 1;
+                    return path;
+                }
+            }
+            suffix++;
+        }
     }
 }

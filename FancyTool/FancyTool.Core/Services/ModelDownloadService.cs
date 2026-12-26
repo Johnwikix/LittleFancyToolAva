@@ -1,6 +1,6 @@
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
-using System.Collections.Concurrent;
+using FancyToolAva.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace FancyToolAva.Services;
@@ -13,7 +13,6 @@ public sealed class ModelDownloadException : Exception
 
 public sealed class ModelDownloadService
 {
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> FileGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly HttpClient _http;
     private readonly ILogger<ModelDownloadService> _logger;
     private static readonly TimeSpan PerFileTimeout = TimeSpan.FromMinutes(15);
@@ -62,8 +61,6 @@ public sealed class ModelDownloadService
             ct.ThrowIfCancellationRequested();
             var entry = entries[i];
             string finalPath = Path.Combine(targetDirectory, entry.FileName);
-            var gate = FileGates.GetOrAdd(Path.GetFullPath(finalPath), static _ => new SemaphoreSlim(1));
-            await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 await EnsureOneAsync(entry, finalPath, progress, ct).ConfigureAwait(false);
@@ -79,12 +76,11 @@ public sealed class ModelDownloadService
                 progress?.Report(new ModelDownloadProgress(
                     entry.FileName, ModelDownloadStage.Failed, 0, null, ex.Message));
             }
-            finally { gate.Release(); }
         }
 
         if (failures.Count > 0)
             throw new ModelDownloadException(
-                "Failed to download models: " + string.Join("; ", failures));
+                string.Join(Environment.NewLine, failures));
     }
 
     private async Task EnsureOneAsync(
@@ -93,7 +89,7 @@ public sealed class ModelDownloadService
         IProgress<ModelDownloadProgress>? progress,
         CancellationToken ct)
     {
-        if (File.Exists(finalPath) && MatchesSha256(finalPath, entry.Sha256))
+        if (File.Exists(finalPath) && await MatchesSha256Async(finalPath, entry.Sha256, ct).ConfigureAwait(false))
         {
             progress?.Report(new ModelDownloadProgress(
                 entry.FileName, ModelDownloadStage.Done, new FileInfo(finalPath).Length, null));
@@ -103,22 +99,18 @@ public sealed class ModelDownloadService
         if (entry.BundledRelativePath is { } relativePath)
         {
             string bundled = Path.Combine(AppContext.BaseDirectory, relativePath);
-            if (!MatchesSha256(bundled, entry.Sha256))
+            if (!await MatchesSha256Async(bundled, entry.Sha256, ct).ConfigureAwait(false))
                 throw new ModelDownloadException($"Bundled model missing or corrupt: {entry.FileName}");
-            string temporary = finalPath + ".partial";
-            try
-            {
-                progress?.Report(new ModelDownloadProgress(entry.FileName, ModelDownloadStage.Verifying, 0, null));
-                using (var input = File.OpenRead(bundled))
-                using (var output = File.Create(temporary))
-                    await input.CopyToAsync(output, ct).ConfigureAwait(false);
-                if (!MatchesSha256(temporary, entry.Sha256)) throw new ModelDownloadException($"Model copy verification failed: {entry.FileName}");
-                ct.ThrowIfCancellationRequested();
-                File.Move(temporary, finalPath, overwrite: true);
-                progress?.Report(new ModelDownloadProgress(entry.FileName, ModelDownloadStage.Done, new FileInfo(finalPath).Length, null));
-                return;
-            }
-            finally { TryDelete(temporary); }
+            using var temporary = new AtomicOutputFile(finalPath);
+            progress?.Report(new ModelDownloadProgress(entry.FileName, ModelDownloadStage.Verifying, 0, null));
+            await using (var input = File.OpenRead(bundled))
+            await using (var output = new FileStream(temporary.TemporaryPath, FileMode.Truncate, FileAccess.Write, FileShare.None))
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+            if (!await MatchesSha256Async(temporary.TemporaryPath, entry.Sha256, ct).ConfigureAwait(false))
+                throw new ModelDownloadException(LocalizationRegistry.Get("Settings.Msg_ModelVerify", entry.FileName));
+            Install(temporary, ct);
+            progress?.Report(new ModelDownloadProgress(entry.FileName, ModelDownloadStage.Done, new FileInfo(finalPath).Length, null));
+            return;
         }
 
         var urls = ResolveUrls(entry);
@@ -129,8 +121,15 @@ public sealed class ModelDownloadService
             ct.ThrowIfCancellationRequested();
             try
             {
-                await DownloadAndVerifyAsync(url, finalPath, entry, progress, ct).ConfigureAwait(false);
+                // ResponseHeadersRead 后 HttpClient.Timeout 不再约束响应体读取。
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(PerFileTimeout);
+                await DownloadAndVerifyAsync(url, finalPath, entry, progress, deadline.Token).ConfigureAwait(false);
                 return;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                lastError = new TimeoutException(LocalizationRegistry.Get("Settings.Msg_ModelTimeout", entry.FileName));
             }
             catch (OperationCanceledException)
             {
@@ -140,12 +139,11 @@ public sealed class ModelDownloadService
             {
                 _logger.LogWarning(ex, "Download attempt failed for {Url}", url);
                 lastError = ex;
-                TryDeletePartial(finalPath);
             }
         }
 
-        throw new ModelDownloadException(
-            $"All download endpoints failed for {entry.FileName}.", lastError!);
+        ct.ThrowIfCancellationRequested();
+        throw new ModelDownloadException(LocalizationRegistry.Get("Settings.Msg_ModelDownloadFailed", entry.FileName), lastError!);
     }
 
     private static IReadOnlyList<string> ResolveUrls(ModelManifestEntry entry)
@@ -191,85 +189,64 @@ public sealed class ModelDownloadService
 
         long? total = response.Content.Headers.ContentLength;
 
-        string tempPath = finalPath + ".partial";
-        try
+        using var output = new AtomicOutputFile(finalPath);
+        string tempPath = output.TemporaryPath;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using (var src = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+        await using (var dst = new FileStream(
+            tempPath, FileMode.Truncate, FileAccess.Write, FileShare.None,
+            bufferSize: 64 * 1024, useAsync: true))
         {
-            await using (var src = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await using (var dst = new FileStream(
-                tempPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                bufferSize: 64 * 1024, useAsync: true))
+            var buffer = new byte[64 * 1024];
+            long downloaded = 0;
+            int read;
+            var lastReport = 0L;
+            progress?.Report(new ModelDownloadProgress(
+                entry.FileName, ModelDownloadStage.Downloading, 0, total));
+            while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
-                var buffer = new byte[64 * 1024];
-                long downloaded = 0;
-                int read;
-                var lastReport = 0L;
-                progress?.Report(new ModelDownloadProgress(
-                    entry.FileName, ModelDownloadStage.Downloading, 0, total));
-                while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                hash.AppendData(buffer.AsSpan(0, read));
+                downloaded += read;
+                // Throttle progress reports: ~50 Hz cap is wasteful for 33 MB
+                // on slow links, so emit at most once per 256 KB.
+                if (downloaded - lastReport >= 256 * 1024)
                 {
-                    await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                    downloaded += read;
-                    // Throttle progress reports: ~50 Hz cap is wasteful for 33 MB
-                    // on slow links, so emit at most once per 256 KB.
-                    if (downloaded - lastReport >= 256 * 1024)
-                    {
-                        lastReport = downloaded;
-                        progress?.Report(new ModelDownloadProgress(
-                            entry.FileName, ModelDownloadStage.Downloading, downloaded, total));
-                    }
+                    lastReport = downloaded;
+                    progress?.Report(new ModelDownloadProgress(
+                        entry.FileName, ModelDownloadStage.Downloading, downloaded, total));
                 }
-                await dst.FlushAsync(ct).ConfigureAwait(false);
             }
-
-            progress?.Report(new ModelDownloadProgress(
-                entry.FileName, ModelDownloadStage.Verifying, new FileInfo(tempPath).Length, total));
-
-            if (!MatchesSha256(tempPath, entry.Sha256))
-            {
-                throw new ModelDownloadException(
-                    $"SHA256 mismatch for {entry.FileName} (downloaded from {url}).");
-            }
-
-            // Atomic-ish replace: on Windows, File.Move(overwrite) is atomic.
-            File.Move(tempPath, finalPath, overwrite: true);
-            progress?.Report(new ModelDownloadProgress(
-                entry.FileName, ModelDownloadStage.Done, new FileInfo(finalPath).Length, total));
+            await dst.FlushAsync(ct).ConfigureAwait(false);
         }
-        catch
+
+        progress?.Report(new ModelDownloadProgress(
+            entry.FileName, ModelDownloadStage.Verifying, new FileInfo(tempPath).Length, total));
+
+        if (entry.Sha256.Length != 0 && !string.Equals(Convert.ToHexString(hash.GetHashAndReset()), entry.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            TryDelete(tempPath);
-            throw;
+            throw new ModelDownloadException(
+                $"SHA256 mismatch for {entry.FileName} (downloaded from {url}).");
         }
+
+        Install(output, ct);
+        progress?.Report(new ModelDownloadProgress(
+            entry.FileName, ModelDownloadStage.Done, new FileInfo(finalPath).Length, total));
     }
 
-    private static bool MatchesSha256(string path, string expectedUpperHex)
+    private void Install(AtomicOutputFile output, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(expectedUpperHex)) return true;
-        try
-        {
-            using var stream = File.OpenRead(path);
-            using var sha = SHA256.Create();
-            var bytes = sha.ComputeHash(stream);
-            var actual = Convert.ToHexString(bytes);
-            return string.Equals(actual, expectedUpperHex, StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
+        string? backup = output.CommitWithBackup(ct);
+        if (backup != null)
+            _logger.LogWarning("模型与清单不符，已在替换前保留原件 {Backup}", backup);
     }
 
-    private static void TryDeletePartial(string finalPath) => TryDelete(finalPath + ".partial");
-
-    private static void TryDelete(string path)
+    private static async Task<bool> MatchesSha256Async(string path, string expected, CancellationToken ct)
     {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch
-        {
-            // best-effort cleanup
-        }
+        if (string.IsNullOrEmpty(expected)) return true;
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false);
+        return string.Equals(Convert.ToHexString(hash), expected, StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -1,355 +1,182 @@
-using Avalonia.Threading;
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Lang.Avalonia;
 using FancyToolAva.Algorithms;
 using FancyToolAva.Algorithms.Encryption;
 using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
 
-namespace FancyToolAva.ViewModels
+namespace FancyToolAva.ViewModels;
+
+public partial class AsymmetricEncryptionViewModel : AsymmetricCipherViewModelBase, IViewState
 {
-    public partial class AsymmetricEncryptionViewModel : AsymmetricCipherViewModelBase, IViewState
+    private sealed record AlgorithmOption(string Name, IEncryptionAsymmetric Encryption,
+        string[] Paddings, int[] KeyLengths, string[] KeyFormats, string[] Modes);
+
+    private readonly AlgorithmOption[] _options =
+    [
+        new("RSA", new RSAEncryption(), ["Pkcs1", "OaepSHA1", "OaepSHA256", "OaepSHA384", "OaepSHA512"],
+            [1024, 2048, 4096], ["PKCS#1", "PKCS#8"], []),
+        new("SM2", new SM2Encryption(), [], [], [], ["C1C2C3", "C1C3C2"])
+    ];
+
+    public AsymmetricEncryptionViewModel(IViewStateService viewStateService, INotificationService notifications)
+        : base(notifications) => InitializeAlgorithms(_options.Select(o => o.Name).ToArray(), viewStateService, this);
+
+    private AlgorithmOption Current => _options[AlgorithmIndex];
+    public string[] Paddings => Current.Paddings;
+    public int[] KeyLengths => Current.KeyLengths;
+    public string[] KeyFormats => Current.KeyFormats;
+    public string[] Modes => Current.Modes;
+    public bool IsPaddingVisible => Paddings.Length != 0;
+    public bool IsKeyLengthVisible => KeyLengths.Length != 0;
+    public bool IsKeyFormatVisible => KeyFormats.Length != 0;
+    public bool IsModeVisible => Modes.Length != 0;
+
+    public string? SelectedPadding
     {
-        private enum AlgorithmKind
+        get;
+        set
         {
-            Rsa,
-            Sm2
+            if (SetChoice(ref field, value, Paddings)) OnPropertyChanged(nameof(PaddingIndex));
         }
+    }
 
-        private sealed class AlgorithmOption
+    public int PaddingIndex => SelectedPadding == null ? 0 : Math.Max(Array.IndexOf(Paddings, SelectedPadding), 0);
+
+    public int? SelectedKeyLength
+    {
+        get;
+        set
         {
-            public required string Name { get; init; }
-            public required AlgorithmKind Kind { get; init; }
-            public required IEncryptionAsymmetric Encryption { get; init; }
-            public string[] Paddings { get; init; } = [];
-            public int[] KeyLengths { get; init; } = [];
-            public string[] KeyFormats { get; init; } = [];
-            public string[] Modes { get; init; } = [];
+            if (SetChoice(ref field, value, KeyLengths)) OnPropertyChanged(nameof(KeyLengthIndex));
         }
+    }
 
-        private readonly AlgorithmOption[] _options;
-        private readonly Dictionary<string, AsymmetricCipherViewState> _algoStates = [];
-        private AlgorithmOption _current;
-        private bool _isRestoring;
+    public int KeyLengthIndex => SelectedKeyLength.HasValue ? Math.Max(Array.IndexOf(KeyLengths, SelectedKeyLength.Value), 0) : 0;
 
-        public string[] Algorithms
+    public string? SelectedKeyFormat
+    {
+        get;
+        set
         {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
+            if (SetChoice(ref field, value, KeyFormats)) OnPropertyChanged(nameof(KeyFormatIndex));
+        }
+    }
 
-        public int AlgorithmIndex
+    public int KeyFormatIndex => SelectedKeyFormat == null ? 0 : Math.Max(Array.IndexOf(KeyFormats, SelectedKeyFormat), 0);
+
+    public string? SelectedMode
+    {
+        get;
+        set
         {
-            get;
-            set
+            if (SetChoice(ref field, value, Modes)) OnPropertyChanged(nameof(ModeIndex));
+        }
+    }
+
+    public int ModeIndex => SelectedMode == null ? 0 : Math.Max(Array.IndexOf(Modes, SelectedMode), 0);
+
+    protected override AsymmetricCipherViewState CaptureCurrent() => new()
+    {
+        InputText = InputText,
+        OutputText = OutputText,
+        PublicKey = PublicKey,
+        PrivateKey = PrivateKey,
+        SelectedPadding = SelectedPadding,
+        SelectedKeyLength = SelectedKeyLength,
+        SelectedKeyFormat = SelectedKeyFormat,
+        SelectedMode = SelectedMode
+    };
+
+    protected override void RestoreCurrent(AsymmetricCipherViewState? state)
+    {
+        OnPropertyChanged(nameof(Paddings));
+        OnPropertyChanged(nameof(KeyLengths));
+        OnPropertyChanged(nameof(KeyFormats));
+        OnPropertyChanged(nameof(Modes));
+        OnPropertyChanged(nameof(IsPaddingVisible));
+        OnPropertyChanged(nameof(IsKeyLengthVisible));
+        OnPropertyChanged(nameof(IsKeyFormatVisible));
+        OnPropertyChanged(nameof(IsModeVisible));
+
+        SelectedPadding = state?.SelectedPadding is { } padding && Paddings.Contains(padding) ? padding : Paddings.FirstOrDefault();
+        SelectedKeyLength = state?.SelectedKeyLength is int bits && KeyLengths.Contains(bits)
+            ? bits : IsKeyLengthVisible ? 2048 : null;
+        SelectedKeyFormat = state?.SelectedKeyFormat is { } format && KeyFormats.Contains(format) ? format : KeyFormats.FirstOrDefault();
+        SelectedMode = state?.SelectedMode is { } mode && Modes.Contains(mode) ? mode : Modes.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedPadding));
+        OnPropertyChanged(nameof(SelectedKeyLength));
+        OnPropertyChanged(nameof(SelectedKeyFormat));
+        OnPropertyChanged(nameof(SelectedMode));
+
+        if (state != null) InputText = state.InputText;
+        OutputText = state?.OutputText ?? string.Empty;
+        PublicKey = state?.PublicKey ?? string.Empty;
+        PrivateKey = state?.PrivateKey ?? string.Empty;
+    }
+
+    protected override void NotifyCommands()
+    {
+        GenerateKeyPairCommand.NotifyCanExecuteChanged();
+        EncryptCommand.NotifyCanExecuteChanged();
+        DecryptCommand.NotifyCanExecuteChanged();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanUseInput))]
+    private Task Encrypt() => TransformAsync(true);
+
+    [RelayCommand(CanExecute = nameof(CanUseOutput))]
+    private Task Decrypt() => TransformAsync(false);
+
+    private Task TransformAsync(bool encrypt)
+    {
+        if (!(encrypt ? CanUseInput() : CanUseOutput())) return Task.CompletedTask;
+        string key = encrypt ? PublicKey : PrivateKey;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            Notifications.ShowWarn(LocalizationRegistry.Get("Encrypt.Msg_KeyMissing"));
+            return Task.CompletedTask;
+        }
+        var encryption = Current.Encryption;
+        string input = encrypt ? InputText : OutputText;
+        string mode = IsPaddingVisible ? Paddings[PaddingIndex] : Modes[ModeIndex];
+        int bits = SelectedKeyLength ?? 0;
+        return RunWorkerAsync(() => encrypt
+            ? encryption.Encrypt(input, key, mode, bits)
+            : encryption.Decrypt(input, key, mode, bits),
+            result =>
             {
-                if (SetProperty(ref field, value))
-                {
-                    OnAlgorithmChanged(value);
-                }
-            }
-        }
+                if (encrypt) OutputText = result;
+                else InputText = result;
+            }, encrypt ? "Encrypt.Msg_EncryptFail" : "Encrypt.Msg_DecryptFail");
+    }
 
-        public string[] Paddings
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
-
-        public int[] KeyLengths
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
-
-        public string[] KeyFormats
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
-
-        public string[] Modes
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        } = [];
-
-        public string? SelectedPadding
-        {
-            get;
-            set
+    [RelayCommand(CanExecute = nameof(CanRun))]
+    private Task GenerateKeyPair()
+    {
+        if (!CanRun()) return Task.CompletedTask;
+        var encryption = Current.Encryption;
+        int bits = SelectedKeyLength ?? 0;
+        string? format = SelectedKeyFormat;
+        return RunWorkerAsync(() => format == null
+            ? encryption.GenerateKeyPair()
+            : encryption.GenerateKeyPair(bits, format),
+            pair =>
             {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(PaddingIndex));
-                }
-            }
-        }
+                PublicKey = pair.Item1;
+                PrivateKey = pair.Item2;
+            }, "Encrypt.Msg_KeyGenerationFailed");
+    }
 
-        public int PaddingIndex => SelectedPadding is null ? 0 : Math.Max(Array.IndexOf(Paddings, SelectedPadding), 0);
+    string IViewState.ViewName => "asymmetricView";
 
-        public int? SelectedKeyLength
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(KeyLengthIndex));
-                }
-            }
-        }
+    object IViewState.CaptureState() => new AsymmetricEncryptionViewState
+    {
+        AlgorithmIndex = AlgorithmIndex,
+        AlgoStates = CaptureAlgorithms()
+    };
 
-        public int KeyLengthIndex => SelectedKeyLength is null ? 0 : Math.Max(Array.IndexOf(KeyLengths, SelectedKeyLength.Value), 0);
-
-        public string? SelectedKeyFormat
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(KeyFormatIndex));
-                }
-            }
-        }
-
-        public int KeyFormatIndex => SelectedKeyFormat is null ? 0 : Math.Max(Array.IndexOf(KeyFormats, SelectedKeyFormat), 0);
-
-        public string? SelectedMode
-        {
-            get;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    OnPropertyChanged(nameof(ModeIndex));
-                }
-            }
-        }
-
-        public int ModeIndex => SelectedMode is null ? 0 : Math.Max(Array.IndexOf(Modes, SelectedMode), 0);
-
-        public bool IsPaddingVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        public bool IsKeyLengthVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        public bool IsKeyFormatVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        public bool IsModeVisible
-        {
-            get;
-            private set => SetProperty(ref field, value);
-        }
-
-        string IViewState.ViewName => "asymmetricView";
-
-        public AsymmetricEncryptionViewModel(IViewStateService viewStateService)
-            : base(new RSAEncryption())
-        {
-            _options =
-            [
-                new AlgorithmOption
-                {
-                    Name = "RSA",
-                    Kind = AlgorithmKind.Rsa,
-                    Encryption = new RSAEncryption(),
-                    Paddings = ["Pkcs1", "OaepSHA1", "OaepSHA256", "OaepSHA384", "OaepSHA512"],
-                    KeyLengths = [1024, 2048, 4096],
-                    KeyFormats = ["PKCS#1", "PKCS#8"]
-                },
-                new AlgorithmOption
-                {
-                    Name = "SM2",
-                    Kind = AlgorithmKind.Sm2,
-                    Encryption = new SM2Encryption(),
-                    Modes = ["C1C2C3", "C1C3C2"]
-                }
-            ];
-            Algorithms = _options.Select(o => o.Name).ToArray();
-            _current = _options[0];
-            ApplyCurrentOptions();
-            RestoreIndexes(null, null, null, null);
-            GenerateKeyPair();
-            viewStateService.Register(this);
-
-            I18nManager.Instance.CultureChanged += (_, _) =>
-            {
-                DisplayTitle = LocalizationRegistry.Get("Encrypt.Asymmetric_Title");
-                DisplaySubtitle = LocalizationRegistry.Get("Encrypt.Asymmetric_Subtitle");
-            };
-        }
-
-        private void OnAlgorithmChanged(int index)
-        {
-            if (index < 0 || index >= _options.Length) return;
-            if (!_isRestoring)
-            {
-                SaveCurrentState();
-            }
-            _current = _options[index];
-            _encryption = _current.Encryption;
-            ApplyCurrentOptions();
-            PostRestore(_current, 3);
-        }
-
-        private void PostRestore(AlgorithmOption option, int attempts)
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (_current != option) return;
-                RestoreCurrentState();
-                if (attempts > 1)
-                {
-                    PostRestore(option, attempts - 1);
-                }
-            }, DispatcherPriority.Background);
-        }
-
-        private void ApplyCurrentOptions()
-        {
-            Paddings = _current.Paddings;
-            KeyLengths = _current.KeyLengths;
-            KeyFormats = _current.KeyFormats;
-            Modes = _current.Modes;
-            IsPaddingVisible = _current.Paddings.Length > 0;
-            IsKeyLengthVisible = _current.KeyLengths.Length > 0;
-            IsKeyFormatVisible = _current.KeyFormats.Length > 0;
-            IsModeVisible = _current.Modes.Length > 0;
-        }
-
-        private void SaveCurrentState()
-        {
-            _algoStates[_current.Name] = new AsymmetricCipherViewState
-            {
-                InputText = InputText,
-                OutputText = OutputText,
-                PublicKey = PublicKey,
-                PrivateKey = PrivateKey,
-                SelectedPadding = SelectedPadding,
-                SelectedKeyLength = SelectedKeyLength,
-                SelectedKeyFormat = SelectedKeyFormat,
-                SelectedMode = SelectedMode
-            };
-        }
-
-        private void RestoreCurrentState()
-        {
-            if (_algoStates.TryGetValue(_current.Name, out var s))
-            {
-                RestoreIndexes(s.SelectedPadding, s.SelectedKeyLength, s.SelectedKeyFormat, s.SelectedMode);
-                PublicKey = s.PublicKey;
-                PrivateKey = s.PrivateKey;
-                InputText = s.InputText;
-                OutputText = s.OutputText;
-            }
-            else
-            {
-                RestoreIndexes(null, null, null, null);
-                GenerateKeyPair();
-            }
-        }
-
-        private void RestoreIndexes(string? padding, int? keyLength, string? keyFormat, string? mode)
-        {
-            SelectedPadding = padding is not null && Paddings.Contains(padding) ? padding : Paddings.Length > 0 ? Paddings[0] : null;
-            SelectedKeyLength = keyLength is not null && KeyLengths.Contains(keyLength.Value) ? keyLength : KeyLengths.Length > 0 ? KeyLengths[0] : null;
-            SelectedKeyFormat = keyFormat is not null && KeyFormats.Contains(keyFormat) ? keyFormat : KeyFormats.Length > 0 ? KeyFormats[0] : null;
-            SelectedMode = mode is not null && Modes.Contains(mode) ? mode : Modes.Length > 0 ? Modes[0] : null;
-            OnPropertyChanged(nameof(SelectedPadding));
-            OnPropertyChanged(nameof(SelectedKeyLength));
-            OnPropertyChanged(nameof(SelectedKeyFormat));
-            OnPropertyChanged(nameof(SelectedMode));
-        }
-
-        [RelayCommand]
-        private void Encrypt()
-        {
-            if (string.IsNullOrEmpty(InputText)) return;
-            if (_current.Kind == AlgorithmKind.Rsa)
-            {
-                OutputText = _encryption.Encrypt(InputText, PublicKey, Paddings[PaddingIndex], KeyLengths[KeyLengthIndex]);
-            }
-            else
-            {
-                OutputText = _encryption.Encrypt(InputText, PublicKey, Modes[ModeIndex]);
-            }
-        }
-
-        [RelayCommand]
-        private void Decrypt()
-        {
-            if (string.IsNullOrEmpty(OutputText)) return;
-            if (_current.Kind == AlgorithmKind.Rsa)
-            {
-                InputText = _encryption.Decrypt(OutputText, PrivateKey, Paddings[PaddingIndex], KeyLengths[KeyLengthIndex]);
-            }
-            else
-            {
-                InputText = _encryption.Decrypt(OutputText, PrivateKey, Modes[ModeIndex]);
-            }
-        }
-
-        [RelayCommand]
-        private void GenerateKeyPair()
-        {
-            if (_current.Kind == AlgorithmKind.Rsa)
-            {
-                var (pub, priv) = _encryption.GenerateKeyPair(KeyLengths[KeyLengthIndex], KeyFormats[KeyFormatIndex]);
-                PublicKey = pub;
-                PrivateKey = priv;
-            }
-            else
-            {
-                var (pub, priv) = _encryption.GenerateKeyPair();
-                PublicKey = pub;
-                PrivateKey = priv;
-            }
-        }
-
-        object IViewState.CaptureState()
-        {
-            SaveCurrentState();
-            return new AsymmetricEncryptionViewState
-            {
-                AlgorithmIndex = AlgorithmIndex,
-                AlgoStates = new Dictionary<string, AsymmetricCipherViewState>(_algoStates)
-            };
-        }
-
-        void IViewState.RestoreState(object state)
-        {
-            if (state is AsymmetricEncryptionViewState s)
-            {
-                _algoStates.Clear();
-                foreach (var kv in s.AlgoStates)
-                {
-                    _algoStates[kv.Key] = kv.Value;
-                }
-                _isRestoring = true;
-                try
-                {
-                    AlgorithmIndex = Math.Clamp(s.AlgorithmIndex, 0, _options.Length - 1);
-                }
-                finally
-                {
-                    _isRestoring = false;
-                }
-                RestoreCurrentState();
-            }
-        }
+    void IViewState.RestoreState(object state)
+    {
+        if (state is AsymmetricEncryptionViewState s) RestoreAlgorithms(s.AlgorithmIndex, s.AlgoStates);
     }
 }

@@ -163,8 +163,11 @@ public sealed unsafe partial class VideoTranscodeService
         Buffer.MemoryCopy(sourceSide->data, targetSide->data, (long)sourceSide->size, (long)sourceSide->size);
     }
 
-    private static void SetFrameColor(AVFrame* frame, AVCodecContext* encoder)
+    private static void PrepareFrameForEncoding(AVFrame* frame, AVCodecContext* encoder)
     {
+        // 帧类型由目标编码器和码率控制决定。复制输入的 I 帧提示会把全帧内源再次编码成全 I 帧。
+        frame->pict_type = AVPictureType.AV_PICTURE_TYPE_NONE;
+        frame->flags &= ~ffmpeg.AV_FRAME_FLAG_KEY;
         frame->color_primaries = encoder->color_primaries;
         frame->color_trc = encoder->color_trc;
         frame->colorspace = encoder->colorspace;

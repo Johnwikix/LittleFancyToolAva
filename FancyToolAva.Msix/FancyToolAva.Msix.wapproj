@@ -48,11 +48,20 @@
   <PropertyGroup>
     <WapProjPath Condition="'$(WapProjPath)'==''">$(MSBuildExtensionsPath)\Microsoft\DesktopBridge\</WapProjPath>
   </PropertyGroup>
+  <!-- DesktopBridge 不使用 .NET SDK 的产物路径规则。必须在导入 Common.props 前指定 NuGet 还原目录。 -->
+  <PropertyGroup Condition="'$(ArtifactsPath)' != ''">
+    <BaseIntermediateOutputPath>$([MSBuild]::NormalizeDirectory('$(ArtifactsPath)', 'obj', '$(MSBuildProjectName)'))</BaseIntermediateOutputPath>
+    <BaseOutputPath>$([MSBuild]::NormalizeDirectory('$(ArtifactsPath)', 'bin', '$(MSBuildProjectName)'))</BaseOutputPath>
+    <AppxPackageDir Condition="'$(AppxPackageDir)' == ''">$([MSBuild]::NormalizeDirectory('$(ArtifactsPath)', 'packages', '$(MSBuildProjectName)'))</AppxPackageDir>
+  </PropertyGroup>
   <Import Project="$(WapProjPath)\Microsoft.DesktopBridge.props" />
+  <PropertyGroup Condition="'$(ArtifactsPath)' != ''">
+    <OutputPath>$(BaseOutputPath)$(Platform)\$(Configuration)\</OutputPath>
+  </PropertyGroup>
   <PropertyGroup>
     <ProjectGuid>{a090bf52-7c87-42f0-82a5-a4fd557df3ce}</ProjectGuid>
     <TargetPlatformVersion>10.0.26100.0</TargetPlatformVersion>
-    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <TargetPlatformMinVersion>10.0.18362.0</TargetPlatformMinVersion>
     <DefaultLanguage>zh-CN</DefaultLanguage>
     <AppxPackageSigningEnabled>False</AppxPackageSigningEnabled>
     <!-- Unsigned packages must not request cleanup of a certificate that was never created. -->
@@ -171,5 +180,29 @@
        Use a separate evaluation so the publish build loads the new NuGet imports. -->
   <Target Name="RestoreMsixProjectReferences" BeforeTargets="SetProjectReferenceProperties" Condition="'$(DesignTimeBuild)' != 'true'">
     <MSBuild Projects="@(ProjectReference)" Targets="Restore" Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=win-x64;SelfContained=true;MSBuildIsRestoring=true" />
+  </Target>
+  <!-- DesktopBridge 另行评估入口工程，忽略传入的 ArtifactsPath，并把普通 bin 路径写入
+       AdditionalProperties.PublishDir。只在显式隔离时，以被引用工程自己的评估结果修正。 -->
+  <Target Name="IsolateMsixEntryPoint" AfterTargets="SetProjectReferenceProperties"
+          Condition="'$(ArtifactsPath)' != '' and '$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="@(ProjectReference)" Targets="GetFancyToolMsixMetadata"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);RuntimeIdentifier=win-x64;SelfContained=true">
+      <Output TaskParameter="TargetOutputs" ItemName="_IsolatedEntry" />
+    </MSBuild>
+    <ItemGroup>
+      <ProjectReferenceWithExtraMetadata Condition="'%(ProjectReferenceWithExtraMetadata.ProjectName)' == 'FancyToolAva'">
+        <OutputPath>@(_IsolatedEntry->'%(AppOutputPath)')</OutputPath>
+        <TargetDir>@(_IsolatedEntry->'%(AppTargetDir)')</TargetDir>
+        <MSBuildProjectExtensionsPath>@(_IsolatedEntry->'%(AppExtensionsPath)')</MSBuildProjectExtensionsPath>
+      </ProjectReferenceWithExtraMetadata>
+      <ProjectReferenceWithPublishProps Condition="'%(ProjectReferenceWithPublishProps.ProjectName)' == 'FancyToolAva'">
+        <OutputPath>@(_IsolatedEntry->'%(AppOutputPath)')</OutputPath>
+        <TargetDir>@(_IsolatedEntry->'%(AppTargetDir)')</TargetDir>
+        <MSBuildProjectExtensionsPath>@(_IsolatedEntry->'%(AppExtensionsPath)')</MSBuildProjectExtensionsPath>
+        <AdditionalProperties Condition="'$(_IsGeneratingAppxPackage)' == 'true'">$([System.Text.RegularExpressions.Regex]::Replace('%(ProjectReferenceWithPublishProps.AdditionalProperties)', '(?i);PublishDir=[^;]*', ''));PublishDir=@(_IsolatedEntry->'%(AppPublishDir)')</AdditionalProperties>
+      </ProjectReferenceWithPublishProps>
+      <_MSBuildProjectReferenceExistent Remove="@(_MSBuildProjectReferenceExistent)" />
+      <_MSBuildProjectReferenceExistent Include="@(ProjectReferenceWithPublishProps)" />
+    </ItemGroup>
   </Target>
 </Project>

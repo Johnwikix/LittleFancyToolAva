@@ -37,6 +37,7 @@ public interface ISuperResolutionService : IDisposable
 
     // ── Model download state (consumed by the UI) ─────────────────────────
     Task WarmupTask { get; }
+    Task PrepareModelAsync(SuperResolutionModel model, CancellationToken ct);
 
     bool IsDownloading { get; }
 

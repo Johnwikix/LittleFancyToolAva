@@ -1,3 +1,4 @@
+using FancyToolAva.Utils;
 using Microsoft.Extensions.Logging;
 using SkiaSharp;
 
@@ -5,7 +6,9 @@ namespace FancyToolAva.Services;
 
 public class ImageConversionService : IImageConversionService
 {
-    private const long MaxImageSize = 1024 * 1024 * 1024;
+    // 文本还要同时持有 UTF-16 字符串、解码字节和 UI 预览，不能沿用普通文件的 1 GiB 限制。
+    public const int MaxBase64Bytes = 128 * 1024 * 1024;
+    public const int MaxBase64Chars = MaxBase64Bytes * 4 / 3 + 1024;
     private const int PreviewMaxDimension = 1920;
     private const int WebpMaxDimension = 16383;
     private readonly ILogger<ImageConversionService> _logger;
@@ -17,35 +20,47 @@ public class ImageConversionService : IImageConversionService
         _logger = logger;
     }
 
-    public async Task<string?> ImageToBase64Async(string imagePath, CancellationToken ct = default)
-    {
-        var fi = new FileInfo(imagePath);
-        if (fi.Length > MaxImageSize)
-            throw new InvalidOperationException($"Image too large ({fi.Length / 1024 / 1024}MB). Max: {MaxImageSize / 1024 / 1024}MB");
-
-        byte[] bytes = await File.ReadAllBytesAsync(imagePath, ct);
-        return await Task.Run(() =>
+    public Task<string?> ImageToBase64Async(string imagePath, CancellationToken ct = default) =>
+        Task.Run<string?>(async () =>
         {
-            string base64 = Convert.ToBase64String(bytes);
-            _logger.LogDebug("Image converted to Base64: {Path} ({Size} bytes -> {B64Length} chars)", imagePath, bytes.Length, base64.Length);
-            return base64;
+            var bytes = await ImageToBytesAsync(imagePath, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return Convert.ToBase64String(bytes);
         }, ct);
+
+    public Task<byte[]?> Base64ToPreviewPngAsync(string base64, CancellationToken ct = default) =>
+        Task.Run<byte[]?>(async () =>
+        {
+            using var source = await DecodeBase64Async(base64, ct).ConfigureAwait(false);
+            return EncodePreviewPng(source);
+        }, ct);
+
+    public Task<byte[]> Base64ToPngAsync(string base64, CancellationToken ct = default) =>
+        Task.Run(async () =>
+        {
+            using var src = await DecodeBase64Async(base64, ct).ConfigureAwait(false);
+            using var data = src.Encode(SKEncodedImageFormat.Png, 100)
+                ?? throw new InvalidDataException(LocalizationRegistry.Get("ImageConvert.Msg_EncodeFailed", "PNG"));
+            ct.ThrowIfCancellationRequested();
+            return data.ToArray();
+        }, ct);
+
+    private static Task<SKBitmap> DecodeBase64Async(string text, CancellationToken ct)
+    {
+        if (text.Length > MaxBase64Chars)
+            throw new InvalidDataException(LocalizationRegistry.Get("Img2Base64.Msg_InputTooLarge"));
+        ReadOnlySpan<char> input = text.AsSpan().Trim();
+        if (input.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase) && input.IndexOf(',') is > 0 and var comma)
+            input = input[(comma + 1)..];
+        byte[] bytes = GC.AllocateUninitializedArray<byte>(input.Length / 4 * 3);
+        if (!Convert.TryFromBase64Chars(input, bytes, out int count) || count == 0)
+            throw new FormatException(LocalizationRegistry.Get("Img2Base64.Msg_DecodeFailInput"));
+        if (count > MaxBase64Bytes)
+            throw new InvalidDataException(LocalizationRegistry.Get("Img2Base64.Msg_InputTooLarge"));
+        return StillImageCodec.DecodeAsync(bytes, count, ct);
     }
 
-    public async Task<byte[]?> Base64ToPreviewPngAsync(string base64, CancellationToken ct = default)
-    {
-        if (base64.Length > MaxImageSize * 4 / 3 + 100)
-            throw new InvalidOperationException("Base64 input too large");
-
-        byte[] bytes = await Task.Run(() => Convert.FromBase64String(base64), ct);
-        return await Task.Run(() =>
-        {
-            using var src = SKBitmap.Decode(bytes);
-            return src == null ? null : EncodePreviewPng(src);
-        }, ct);
-    }
-
-    public async Task<string?> ConvertImageFormatAsync(
+    public Task<string?> ConvertImageFormatAsync(
         string inputPath,
         string outputPath,
         string format,
@@ -56,139 +71,82 @@ public class ImageConversionService : IImageConversionService
         int? scalePercent = null,
         SuperResolutionModel? superResolutionModel = null,
         int superResolutionScale = 4,
-        ISuperResolutionService? superResolutionService = null)
+        ISuperResolutionService? superResolutionService = null, bool overwrite = true)
     {
-        string tmpPath = outputPath + ".tmp";
-        var (outputFormat, quality) = MapFormat(format);
-
-        int? effectiveMaxDim = maxDimension;
-
-        if (outputFormat == SKEncodedImageFormat.Webp)
+        return Task.Run<string?>(async () =>
         {
-            using var codec = SKCodec.Create(inputPath);
-            if (codec.Info.Width > WebpMaxDimension || codec.Info.Height > WebpMaxDimension)
-            {
-                int formatLimit = WebpMaxDimension;
-                effectiveMaxDim = effectiveMaxDim.HasValue
-                    ? Math.Min(effectiveMaxDim.Value, formatLimit)
-                    : formatLimit;
-                _logger.LogInformation("WebP auto-downscale: {Input} exceeds {Limit}px, limiting to {Limit}px", inputPath, WebpMaxDimension, WebpMaxDimension);
-            }
-        }
+            ct.ThrowIfCancellationRequested();
+            AtomicOutputFile.EnsureDifferentPaths(inputPath, outputPath);
+            string targetFormat = format.ToLowerInvariant();
+            if (maxDimension is <= 0) throw new ArgumentOutOfRangeException(nameof(maxDimension));
+            if (scalePercent is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(scalePercent));
+            using var original = await StillImageCodec.DecodeAsync(inputPath, ct).ConfigureAwait(false);
+            progress?.Report(0.05);
+            ct.ThrowIfCancellationRequested();
 
-        if (superResolutionModel.HasValue && superResolutionService != null)
-        {
-            using var codec = SKCodec.Create(inputPath);
-            if (codec == null)
-                throw new InvalidOperationException($"Failed to read image: {inputPath}");
-            int srTarget = superResolutionScale == 2 ? 2 : 4;
-            long outW = (long)codec.Info.Width * srTarget;
-            long outH = (long)codec.Info.Height * srTarget;
-            if (outW > SuperResolutionService.MaxOutputDimension || outH > SuperResolutionService.MaxOutputDimension)
-            {
-                throw new SuperResolutionOutputTooLargeException(
-                    (int)Math.Min(outW, int.MaxValue),
-                    (int)Math.Min(outH, int.MaxValue),
-                    SuperResolutionService.MaxOutputDimension);
-            }
-        }
-
-return await Task.Run(async () =>
-        {
-            SKBitmap? original = null;
-            SKBitmap? resized = null;
-            SKBitmap? srBitmap = null;
+            SKBitmap? upscaled = null;
             try
             {
-                original = SKBitmap.Decode(inputPath);
-                if (original == null)
-                    throw new InvalidOperationException($"Failed to decode image: {inputPath}");
-                progress?.Report(0.05);
-
-                SKBitmap workingBitmap = original;
-
-                if (superResolutionModel.HasValue && superResolutionService != null)
+                if (superResolutionModel.HasValue)
                 {
-                    int srTarget = superResolutionScale == 2 ? 2 : 4;
-                    srBitmap = await superResolutionService.UpscaleAsync(workingBitmap, superResolutionModel.Value, srTarget,
-                        new Progress<double>(p => progress?.Report(0.05 + p * 0.55)), ct);
-                    workingBitmap = srBitmap;
-                    original.Dispose();
-                    _logger.LogInformation("Super-resolution applied: {Input} -> {W}x{H} ({Scale}x, model={Model})",
-                        inputPath, workingBitmap.Width, workingBitmap.Height, srTarget, superResolutionModel.Value);
+                    ArgumentNullException.ThrowIfNull(superResolutionService);
+                    if (superResolutionScale is not (2 or 4)) throw new ArgumentOutOfRangeException(nameof(superResolutionScale));
+                    long width = (long)original.Width * superResolutionScale;
+                    long height = (long)original.Height * superResolutionScale;
+                    if (width > SuperResolutionService.MaxOutputDimension || height > SuperResolutionService.MaxOutputDimension)
+                        throw new SuperResolutionOutputTooLargeException((int)Math.Min(int.MaxValue, width),
+                            (int)Math.Min(int.MaxValue, height), SuperResolutionService.MaxOutputDimension);
+                    upscaled = await superResolutionService.UpscaleAsync(original, superResolutionModel.Value,
+                        superResolutionScale, progress == null ? null : new UpscaleProgress(progress), ct).ConfigureAwait(false);
                 }
+                var source = upscaled ?? original;
+                int limit = targetFormat == "webp"
+                    ? Math.Min(maxDimension ?? int.MaxValue, WebpMaxDimension)
+                    : maxDimension ?? int.MaxValue;
+                using var resized = scalePercent is < 100 || Math.Max(source.Width, source.Height) > limit
+                    ? ResizeToFit(source, limit, filterType, scalePercent ?? 100, ct)
+                    : null;
+                ct.ThrowIfCancellationRequested();
+                progress?.Report(0.7);
 
-                if (effectiveMaxDim.HasValue)
-                {
-                    if (workingBitmap.Width > effectiveMaxDim.Value || workingBitmap.Height > effectiveMaxDim.Value)
-                    {
-                        resized = ResizeToFit(workingBitmap, effectiveMaxDim.Value, filterType);
-                        progress?.Report(0.7);
-                    }
-                }
-                else if (scalePercent.HasValue && scalePercent.Value > 0 && scalePercent.Value < 100)
-                {
-                    int newW = Math.Max(1, workingBitmap.Width * scalePercent.Value / 100);
-                    int newH = Math.Max(1, workingBitmap.Height * scalePercent.Value / 100);
-                    resized = ResizeExact(workingBitmap, newW, newH, filterType);
-                    progress?.Report(0.7);
-                }
-
-                var src = resized ?? workingBitmap;
-
-                using var image = SKImage.FromBitmap(src);
-                using var data = image.Encode(outputFormat, quality);
-                progress?.Report(0.85);
-
-                using (var tmpFs = File.Create(tmpPath))
-                {
-                    data.SaveTo(tmpFs);
-                }
+                using var output = new AtomicOutputFile(outputPath);
+                await StillImageCodec.EncodeAsync(resized ?? source, output.TemporaryPath, targetFormat, ct).ConfigureAwait(false);
                 progress?.Report(0.95);
-
-                if (File.Exists(outputPath))
-                    File.Delete(outputPath);
-                File.Move(tmpPath, outputPath);
-
-                _logger.LogInformation("Image converted: {Input} -> {Output} ({Format})", inputPath, outputPath, format);
-                progress?.Report(1.0);
+                output.Commit(ct, overwrite);
+                progress?.Report(1);
+                _logger.LogDebug("图片已保存 {Path}", outputPath);
                 return outputPath;
-            }
-            catch
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                _logger.LogWarning("Image conversion failed: {Input}", inputPath);
-                throw;
             }
             finally
             {
-                resized?.Dispose();
-                srBitmap?.Dispose();
-                original?.Dispose();
+                upscaled?.Dispose();
             }
         }, ct);
     }
 
-    public async Task<byte[]?> LoadPreviewPngAsync(string imagePath, CancellationToken ct = default)
+    private sealed class UpscaleProgress(IProgress<double> progress) : IProgress<double>
     {
-        var fi = new FileInfo(imagePath);
-        if (fi.Length > MaxImageSize)
-            throw new InvalidOperationException($"Image too large ({fi.Length / 1024 / 1024}MB). Max: {MaxImageSize / 1024 / 1024}MB");
-
-        return await Task.Run(() =>
-        {
-            using var src = SKBitmap.Decode(imagePath);
-            return src == null ? null : EncodePreviewPng(src);
-        }, ct);
+        public void Report(double value) => progress.Report(0.05 + value * 0.55);
     }
+
+    public Task<byte[]?> LoadPreviewPngAsync(string imagePath, CancellationToken ct = default) =>
+        Task.Run<byte[]?>(async () =>
+        {
+            using var src = await StillImageCodec.DecodeAsync(imagePath, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return EncodePreviewPng(src);
+        }, ct);
 
     public async Task<byte[]> ImageToBytesAsync(string imagePath, CancellationToken ct = default)
     {
-        var fi = new FileInfo(imagePath);
-        if (fi.Length > MaxImageSize)
-            throw new InvalidOperationException($"Image too large ({fi.Length / 1024 / 1024}MB). Max: {MaxImageSize / 1024 / 1024}MB");
-
-        return await File.ReadAllBytesAsync(imagePath, ct);
+        await using var stream = new FileStream(imagePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        long length = stream.Length;
+        if (length > MaxBase64Bytes)
+            throw new InvalidDataException(LocalizationRegistry.Get("Img2Base64.Msg_InputTooLarge"));
+        var bytes = new byte[(int)length];
+        await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+        return bytes;
     }
 
     public async Task<byte[]> CreateIcoBytesAsync(string imagePath, int size, CancellationToken ct = default)
@@ -196,12 +154,9 @@ return await Task.Run(async () =>
         if (!AvailableIcoSizes.Contains(size))
             throw new ArgumentException($"Icon size must be one of: {string.Join(", ", AvailableIcoSizes)}");
 
-        return await Task.Run(() =>
+        return await Task.Run(async () =>
         {
-            using var src = SKBitmap.Decode(imagePath);
-            if (src == null)
-                throw new InvalidOperationException($"Failed to decode image: {imagePath}");
-
+            using var src = await StillImageCodec.DecodeAsync(imagePath, ct).ConfigureAwait(false);
             uint side = (uint)Math.Min(src.Width, src.Height);
             int x = (src.Width - (int)side) / 2;
             int y = (src.Height - (int)side) / 2;
@@ -222,25 +177,14 @@ return await Task.Run(async () =>
         }, ct);
     }
 
-    public async Task<bool> SaveAsIcoAsync(string imagePath, string outputPath, int size, CancellationToken ct = default)
+    public async Task<bool> SaveAsIcoAsync(string imagePath, string outputPath, int size, CancellationToken ct = default, bool overwrite = true)
     {
-        byte[] icoBytes = await CreateIcoBytesAsync(imagePath, size, ct);
-        string tmpPath = outputPath + ".tmp";
-        try
-        {
-            await File.WriteAllBytesAsync(tmpPath, icoBytes, ct);
-            if (File.Exists(outputPath))
-                File.Delete(outputPath);
-            File.Move(tmpPath, outputPath);
-            _logger.LogInformation("ICO saved: {Output} ({Size}x{Size})", outputPath, size, size);
-            return true;
-        }
-        catch
-        {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            _logger.LogWarning("ICO save failed: {Output}", outputPath);
-            throw;
-        }
+        AtomicOutputFile.EnsureDifferentPaths(imagePath, outputPath);
+        byte[] icoBytes = await CreateIcoBytesAsync(imagePath, size, ct).ConfigureAwait(false);
+        using var output = new AtomicOutputFile(outputPath);
+        await File.WriteAllBytesAsync(output.TemporaryPath, icoBytes, ct).ConfigureAwait(false);
+        output.Commit(ct, overwrite);
+        return true;
     }
 
     private static byte[] CreateIcoBytesFromPng(byte[] pngBytes, int size)
@@ -263,68 +207,37 @@ return await Task.Run(async () =>
         return ms.ToArray();
     }
 
-    private byte[] EncodePreviewPng(SKBitmap src)
+    private static byte[] EncodePreviewPng(SKBitmap src)
     {
-        var bitmap = src;
-        bool shouldDispose = false;
-
-        if (src.Width > PreviewMaxDimension || src.Height > PreviewMaxDimension)
-        {
-            float scale = Math.Min((float)PreviewMaxDimension / src.Width, (float)PreviewMaxDimension / src.Height);
-            int newW = Math.Max(1, (int)(src.Width * scale));
-            int newH = Math.Max(1, (int)(src.Height * scale));
-            bitmap = ResizeExact(src, newW, newH, null);
-            shouldDispose = true;
-        }
-
-        using var image = SKImage.FromBitmap(bitmap);
-        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
-        byte[] pngBytes = data.ToArray();
-
-        if (shouldDispose) bitmap.Dispose();
-        return pngBytes;
+        using var resized = Math.Max(src.Width, src.Height) > PreviewMaxDimension
+            ? ResizeToFit(src, PreviewMaxDimension, null)
+            : null;
+        using var image = SKImage.FromBitmap(resized ?? src);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100)
+            ?? throw new InvalidDataException(LocalizationRegistry.Get("ImageConvert.Msg_EncodeFailed", "PNG"));
+        return data.ToArray();
     }
 
-    private static SKBitmap ResizeToFit(SKBitmap src, int maxDim, string? filterType)
+    private static SKBitmap ResizeToFit(SKBitmap src, int maxDim, string? filterType, int percent = 100, CancellationToken ct = default)
     {
-        float scale = Math.Min((float)maxDim / src.Width, (float)maxDim / src.Height);
-        int newW = Math.Max(1, (int)(src.Width * scale));
-        int newH = Math.Max(1, (int)(src.Height * scale));
-
-        return ResizeExact(src, newW, newH, filterType);
+        // 保持向下取整。用整数比例避免 100 × 29% 在浮点数截断后变成 28。
+        int longest = Math.Max(src.Width, src.Height);
+        bool limited = maxDim * 100L < (long)longest * percent;
+        long numerator = limited ? maxDim : percent;
+        int denominator = limited ? longest : 100;
+        int width = Math.Max(1, (int)(src.Width * numerator / denominator));
+        int height = Math.Max(1, (int)(src.Height * numerator / denominator));
+        return ResizeExact(src, width, height, filterType, ct);
     }
 
-    private static SKBitmap ResizeExact(SKBitmap src, int width, int height, string? filterType)
+    internal static SKBitmap ResizeExact(SKBitmap src, int width, int height, string? filterType, CancellationToken ct = default)
     {
-        var info = new SKImageInfo(width, height, src.ColorType, src.AlphaType);
-        return src.Resize(info, MapSamplingOptions(filterType));
+        if (!string.IsNullOrEmpty(filterType))
+            return StillImageCodec.Resize(src, width, height, filterType, ct);
+
+        var info = src.Info.WithSize(width, height);
+        var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
+        return src.Resize(info, sampling)
+            ?? throw new InvalidDataException(LocalizationRegistry.Get("ImageConvert.Msg_ImageTooLarge"));
     }
-
-    private static SKSamplingOptions MapSamplingOptions(string? filter)
-    {
-        if (string.IsNullOrEmpty(filter))
-            return new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
-
-        return filter.ToLowerInvariant() switch
-        {
-            "lanczos" => new SKSamplingOptions(new SKCubicResampler(1.0f / 3, 1.0f / 3)),
-            "mitchell" => new SKSamplingOptions(new SKCubicResampler(1.0f / 3, 1.0f / 3)),
-            "catrom" => new SKSamplingOptions(SKCubicResampler.CatmullRom),
-            "cubic" => new SKSamplingOptions(SKCubicResampler.CatmullRom),
-            "triangle" => new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None),
-            "box" => new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None),
-            _ => new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear)
-        };
-    }
-
-    private static (SKEncodedImageFormat Format, int Quality) MapFormat(string format) => format.ToLowerInvariant() switch
-    {
-        "jpg" or "jpeg" => (SKEncodedImageFormat.Jpeg, 90),
-        "png" => (SKEncodedImageFormat.Png, 100),
-        "gif" => (SKEncodedImageFormat.Gif, 100),
-        "bmp" => (SKEncodedImageFormat.Bmp, 100),
-        "webp" => (SKEncodedImageFormat.Webp, 100),
-        "heic" => (SKEncodedImageFormat.Heif, 100),
-        _ => throw new NotSupportedException($"Format '{format}' is not supported.")
-    };
 }

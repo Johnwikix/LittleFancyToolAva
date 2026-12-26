@@ -11,7 +11,7 @@ public sealed unsafe partial class AudioConvertService
         private readonly IAudioUpsamplingProcessor _processor;
         private readonly double[] _input, _output;
         private readonly int _channels;
-        private readonly FrameFeeder _feeder;
+        private readonly AudioFrameFeeder _feeder;
         private readonly AVCodecContext* _encoder;
         private readonly SwrContext* _gainSwr;
         private readonly AVFrame* _gainFrame;
@@ -26,7 +26,7 @@ public sealed unsafe partial class AudioConvertService
         private bool _finished, _disposed;
 
         /// <summary>接管一个处理器及其当前文件独有的信号状态。</summary>
-        public EnhancementFeeder(IAudioUpsamplingProcessor processor, AVCodecContext* encoder, FrameFeeder feeder,
+        public EnhancementFeeder(IAudioUpsamplingProcessor processor, AVCodecContext* encoder, AudioFrameFeeder feeder,
             SwrContext* gainSwr, AVFrame* gainFrame, bool applyGain, double gain, CancellationToken cancellationToken)
         {
             _processor = processor;

@@ -1,5 +1,3 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using FancyToolAva.Models;
 using FancyToolAva.Services;
 
@@ -16,24 +14,25 @@ internal static class ModelsCommands
 
     private static Task<int> ListAsync(CliContext ctx)
     {
+        ctx.LoadModelPreferences();
         var image = Enum.GetValues<SuperResolutionModel>().Select(model =>
         {
             ModelManifestEntry entry = ModelManifest.GetImageModel(model);
             string path = Path.Combine(AppPaths.ModelsDirectory, entry.FileName);
-            return new { name = ToImageName(model), model = model.ToString(), file = entry.FileName, path, installed = File.Exists(path) };
+            return new { name = ToImageName(model), model = model.ToString(), file = entry.FileName, path, installed = new FileInfo(path) is { Exists: true, Length: > 0 } };
         }).ToList();
 
         var videoSr = VideoSrModelCatalog.Models.Select(definition =>
         {
             string path = Path.Combine(AppPaths.ModelsDirectory, "VideoSr", definition.FullPrecision.FileName);
-            return new { name = ToVideoSrName(definition.Model), model = definition.Model.ToString(), file = path, path, installed = File.Exists(path) };
+            return new { name = ToVideoSrName(definition.Model), model = definition.Model.ToString(), file = definition.FullPrecision.FileName, path, installed = new FileInfo(path) is { Exists: true, Length: > 0 } };
         }).ToList();
 
         var interpolation = Enum.GetValues<VideoInterpolationModel>().Select(model =>
         {
-            string fileName = model == VideoInterpolationModel.Rife425Lite ? "rife_v4.25_lite_v2.onnx" : "rife_v4.25_v2.onnx";
+            string fileName = VideoInterpolationService.GetModel(model).FileName;
             string path = Path.Combine(AppPaths.ModelsDirectory, "Interpolation", fileName);
-            return new { name = model == VideoInterpolationModel.Rife425Lite ? "rife425-lite" : "rife425", model = model.ToString(), file = fileName, path, installed = File.Exists(path) };
+            return new { name = model == VideoInterpolationModel.Rife425Lite ? "rife425-lite" : "rife425", model = model.ToString(), file = fileName, path, installed = new FileInfo(path) is { Exists: true, Length: > 0 } };
         }).ToList();
 
         if (ctx.Json)
@@ -62,125 +61,120 @@ internal static class ModelsCommands
 
     private static async Task<int> InstallAsync(CliContext ctx)
     {
-        if (ctx.Args.Get("--dir") is { } directory)
-            AppPaths.InitializeModelsDirectory(directory);
-        IProgress<ModelDownloadProgress> progress = new Progress<ModelDownloadProgress>(p =>
-        {
-            if (ctx.Quiet) return;
-            double? fraction = p.TotalBytes is > 0 ? (double)p.BytesDownloaded / p.TotalBytes.Value : null;
-            ctx.Progress(fraction ?? 0);
-            if (p.Stage == ModelDownloadStage.Failed) ctx.Error(p.Message);
-        });
-        var installed = new List<string>();
-
-        if (ctx.Args.Get("--image") is { } imageName)
-        {
-            var models = new List<SuperResolutionModel>();
-            if (imageName.Equals("all", StringComparison.OrdinalIgnoreCase))
-                models.AddRange(Enum.GetValues<SuperResolutionModel>());
-            else
-                models.Add(ParseImageModel(imageName));
-            var downloader = ctx.Get<ModelDownloadService>();
-            foreach (SuperResolutionModel model in models.Distinct())
+        // 先验证所有选择，避免拼写错误时已启动其他模型下载。
+        SuperResolutionModel[] images = SelectModels(ctx.Args.Get("--image"), name => ParseImageModel(name, ctx.Zh));
+        VideoSrModel[] videos = SelectModels(ctx.Args.Get("--video-sr"), name => ParseVideoSrModel(name, ctx.Zh));
+        VideoInterpolationModel[] interpolation = SelectModels(ctx.Args.Get("--interpolation"), value =>
+            value.ToLowerInvariant() switch
             {
-                ModelManifestEntry entry = ModelManifest.GetImageModel(model);
-                await downloader.EnsureModelsAsync([entry], AppPaths.ModelsDirectory, progress, ctx.CancellationToken).ConfigureAwait(false);
-                installed.Add(entry.FileName);
-            }
-        }
-
-        if (ctx.Args.Get("--video-sr") is { } videoName)
-        {
-            var service = ctx.Get<IVideoSuperResolutionService>();
-            service.DownloadProgressChanged += p => progress.Report(p);
-            var models = videoName.Equals("all", StringComparison.OrdinalIgnoreCase)
-                ? VideoSrModelCatalog.Models.Select(m => m.Model).ToList()
-                : [ParseVideoSrModel(videoName)];
-            foreach (VideoSrModel model in models)
-            {
-                await service.EnsureModelAsync(model, ctx.CancellationToken).ConfigureAwait(false);
-                installed.Add(VideoSrModelCatalog.Get(model).FullPrecision.FileName);
-            }
-        }
-
-        if (ctx.Args.Get("--interpolation") is { } interpolationName)
-        {
-            var service = ctx.Get<IVideoInterpolationService>();
-            service.DownloadProgressChanged += p => progress.Report(p);
-            var models = interpolationName.Equals("all", StringComparison.OrdinalIgnoreCase)
-                ? Enum.GetValues<VideoInterpolationModel>()
-                : [interpolationName.ToLowerInvariant() == "rife425" ? VideoInterpolationModel.Rife425 : VideoInterpolationModel.Rife425Lite];
-            foreach (VideoInterpolationModel model in models)
-            {
-                await service.EnsureModelAsync(model, ctx.CancellationToken).ConfigureAwait(false);
-                installed.Add(model.ToString());
-            }
-        }
-
-        ctx.ProgressDone();
-        if (installed.Count == 0)
+                "rife425" => VideoInterpolationModel.Rife425,
+                "rife425-lite" => VideoInterpolationModel.Rife425Lite,
+                _ => throw new CliUsageException(ctx.Zh ? $"未知的插帧模型 {value}。" : $"Unknown interpolation model {value}."),
+            });
+        if (images.Length + videos.Length + interpolation.Length == 0)
             throw new CliUsageException(ctx.Zh
                 ? "指定 --image、--video-sr 或 --interpolation。"
                 : "Specify --image, --video-sr, or --interpolation.");
-        if (ctx.Json) ctx.WriteJson(new { modelDirectory = AppPaths.ModelsDirectory, installed });
-        else ctx.WriteResult((ctx.Zh ? "已安装: " : "Installed: ") + string.Join(", ", installed));
-        return 0;
+        if (ctx.Args.Get("--dir") is { } directory) AppPaths.InitializeModelsDirectory(directory);
+        else ctx.LoadModelPreferences();
+
+        var installed = new List<string>();
+        var errors = new List<object>();
+        var progress = new DownloadProgress(ctx);
+        if (images.Length > 0)
+        {
+            var downloader = ctx.Get<ModelDownloadService>();
+            foreach (var image in images)
+            {
+                var entry = ModelManifest.GetImageModel(image);
+                await InstallOneAsync(entry.FileName, () =>
+                    downloader.EnsureModelsAsync([entry], AppPaths.ModelsDirectory, progress, ctx.CancellationToken)).ConfigureAwait(false);
+            }
+        }
+        if (videos.Length > 0)
+        {
+            var service = ctx.Get<IVideoSuperResolutionService>();
+            service.DownloadProgressChanged += progress.Report;
+            try
+            {
+                foreach (var video in videos)
+                    await InstallOneAsync(VideoSrModelCatalog.Get(video).FullPrecision.FileName,
+                        () => service.EnsureModelAsync(video, ctx.CancellationToken)).ConfigureAwait(false);
+            }
+            finally { service.DownloadProgressChanged -= progress.Report; }
+        }
+        if (interpolation.Length > 0)
+        {
+            var service = ctx.Get<IVideoInterpolationService>();
+            service.DownloadProgressChanged += progress.Report;
+            try
+            {
+                foreach (var model in interpolation)
+                    await InstallOneAsync(VideoInterpolationService.GetModel(model).FileName,
+                        () => service.EnsureModelAsync(model, ctx.CancellationToken)).ConfigureAwait(false);
+            }
+            finally { service.DownloadProgressChanged -= progress.Report; }
+        }
+
+        if (ctx.Json) ctx.WriteJson(new { modelDirectory = AppPaths.ModelsDirectory, installed, failed = errors.Count, errors });
+        else if (installed.Count != 0) ctx.WriteResult((ctx.Zh ? "已安装 " : "Installed ") + string.Join(", ", installed));
+        return errors.Count == 0 ? 0 : 1;
+
+        async Task InstallOneAsync(string name, Func<Task> action)
+        {
+            ctx.CancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await action().ConfigureAwait(false);
+                installed.Add(name);
+            }
+            catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                errors.Add(new { name, error = ex.Message });
+                if (!ctx.Json) ctx.Error($"{name} - {ex.Message}");
+            }
+            finally { ctx.ProgressDone(); }
+        }
     }
+
+    private sealed class DownloadProgress(CliContext ctx) : IProgress<ModelDownloadProgress>
+    {
+        public void Report(ModelDownloadProgress value)
+        {
+            if (value.TotalBytes is > 0)
+                ctx.ProgressReporter?.Report((double)value.BytesDownloaded / value.TotalBytes.Value);
+        }
+    }
+
+    private static T[] SelectModels<T>(string? value, Func<string, T> parse) where T : struct, Enum =>
+        value is null ? [] : value.Equals("all", StringComparison.OrdinalIgnoreCase) ? Enum.GetValues<T>() : [parse(value)];
 
     private static async Task<int> DirAsync(CliContext ctx)
     {
-        if (ctx.Args.Get("--set") is { } directory)
-        {
-            PersistModelDirectory(directory);
-            AppPaths.InitializeModelsDirectory(directory);
-        }
-        else if (ctx.Args.GetBool("--reset"))
-        {
-            PersistModelDirectory(string.Empty);
-            AppPaths.InitializeModelsDirectory(null);
-        }
+        string? directory = ctx.Args.Get("--set");
+        bool reset = ctx.Args.GetBool("--reset");
+        if (directory is not null && reset)
+            throw new CliUsageException(ctx.Zh ? "--set 与 --reset 不能同时使用。" : "Use either --set or --reset.");
+        if (directory is not null || reset)
+            await CliPreferences.SaveModelDirectoryAsync(ctx, directory).ConfigureAwait(false);
+        else
+            ctx.LoadModelPreferences();
         if (ctx.Json) ctx.WriteJson(new { modelDirectory = AppPaths.ModelsDirectory });
         else ctx.WriteResult(AppPaths.ModelsDirectory);
-        await Task.CompletedTask;
         return 0;
     }
 
-    /// <summary>只修改 preferences.json 的模型目录字段，保留主题/语言等用户设置。</summary>
-    private static void PersistModelDirectory(string directory)
-    {
-        string path = Path.Combine(AppPaths.DataDirectory, "preferences.json");
-        JsonObject root;
-        if (File.Exists(path))
-        {
-            try { root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject ?? new JsonObject(); }
-            catch (JsonException) { root = new JsonObject(); }
-        }
-        else
-        {
-            root = new JsonObject();
-        }
-        if (root["Preferences"] is not JsonObject preferences)
-        {
-            preferences = new JsonObject();
-            root["Preferences"] = preferences;
-        }
-        preferences["ModelStorageDirectory"] = directory;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temporary = path + ".tmp";
-        File.WriteAllText(temporary, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temporary, path, overwrite: true);
-    }
-
-    private static SuperResolutionModel ParseImageModel(string value) => value.ToLowerInvariant() switch
+    internal static SuperResolutionModel ParseImageModel(string value, bool zh) => value.ToLowerInvariant() switch
     {
         "realesrgan-x4plus" or "realesrgan-x4plus-fp16" => SuperResolutionModel.RealEsrganX4Plus,
         "realesrgan-x4plus-anime" => SuperResolutionModel.RealEsrganX4PlusAnime,
         "realesr-general-x4v3" or "realesrgan-general-x4v3" => SuperResolutionModel.RealEsrganGeneralX4V3,
         "clearreality" or "span-clearreality" or "4x-clearrealityv1" => SuperResolutionModel.SpanClearRealityV1,
-        _ => throw new CliUsageException($"Unknown image model: {value}"),
+        _ => throw new CliUsageException(zh ? $"未知的图像超分模型 {value}。" : $"Unknown image model: {value}"),
     };
 
-    private static VideoSrModel ParseVideoSrModel(string value) => value.ToLowerInvariant() switch
+    internal static VideoSrModel ParseVideoSrModel(string value, bool zh) => value.ToLowerInvariant() switch
     {
         "anime4k-cnn-s" => VideoSrModel.Anime4KCnnS,
         "anime4k-cnn-m" => VideoSrModel.Anime4KCnnM,
@@ -188,7 +182,7 @@ internal static class ModelsCommands
         "fsrcnnx-m" => VideoSrModel.FsrcnnxM,
         "ravu-lite-r2" => VideoSrModel.RavuLiteR2,
         "ravu-lite-r3" => VideoSrModel.RavuLiteR3,
-        _ => throw new CliUsageException($"Unknown video SR model: {value}"),
+        _ => throw new CliUsageException(zh ? $"未知的视频超分模型 {value}。" : $"Unknown video SR model: {value}"),
     };
 
     private static string ToImageName(SuperResolutionModel model) => model switch

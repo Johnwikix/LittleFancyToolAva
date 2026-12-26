@@ -12,7 +12,7 @@ public sealed class RangeObservableCollection<T> : ObservableCollection<T>
 {
     public void AddRange(IEnumerable<T> items)
     {
-        var list = items.ToList();
+        var list = items as List<T> ?? items.ToList();
         if (list.Count == 0) return;
         CheckReentrancy();
         foreach (T item in list)

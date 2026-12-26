@@ -4,7 +4,7 @@ namespace FancyToolAva.Models.ViewStates;
 /// 串口调试页面状态（v2）：保存多个会话、当前选中会话。
 /// 旧的 v1 扁平字段保留用于迁移，读到即转换为单会话。
 /// </summary>
-public class SerialPortViewState
+public sealed record SerialPortViewState
 {
     public int SchemaVersion { get; set; } = 2;
 
@@ -30,7 +30,7 @@ public class SerialPortViewState
     public int SendCount { get; set; } = 1;
 }
 
-public class SerialSessionViewState
+public sealed record SerialSessionViewState
 {
     public string Id { get; set; } = string.Empty;
     public string Alias { get; set; } = string.Empty;

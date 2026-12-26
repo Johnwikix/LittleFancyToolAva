@@ -1,0 +1,70 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:FancyToolAva.ViewModels"
+             xmlns:models="clr-namespace:FancyToolAva.Models;assembly=FancyTool.Core"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
+             x:Class="FancyToolAva.Views.Controls.BatchFileQueueView"
+             x:DataType="vm:IBatchFileQueue">
+    <Border Classes="ToolCard" Padding="0" DragDrop.AllowDrop="True"
+            DragDrop.DragEnter="OnDragOver" DragDrop.DragOver="OnDragOver" DragDrop.Drop="OnDrop">
+        <Grid RowDefinitions="Auto,*,Auto">
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="16,12,16,8">
+                <TextBlock Classes="SectionHeader" Text="{Binding StatusText}" TextWrapping="Wrap"
+                           MaxLines="3" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding StatusText}"
+                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Button Command="{Binding AddFilesCommand}" Content="{lan:I18n FileEnc.Button_AddFiles}" />
+                    <Button Command="{Binding AddFolderCommand}" Content="{lan:I18n FileEnc.Button_AddFolder}" />
+                    <Button Command="{Binding ClearListCommand}" Content="{lan:I18n FileEnc.Button_Clear}" />
+                </StackPanel>
+            </Grid>
+            <StackPanel Grid.Row="1" Margin="{StaticResource CardPadding}" Spacing="{StaticResource StackSpacing}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="{Binding !HasRows}"
+                        IsHitTestVisible="False">
+                <ui:FASymbolIcon Symbol="OpenFile" FontSize="30" Opacity="0.6" HorizontalAlignment="Center" />
+                <TextBlock Classes="Caption" Text="{Binding DropHint}" TextWrapping="Wrap" TextAlignment="Center" />
+            </StackPanel>
+            <ListBox Grid.Row="1" IsVisible="{Binding HasRows}" ItemsSource="{Binding Rows}"
+                     BorderThickness="0" Margin="8,0,8,8" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="models:BatchFileItem">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="4,2">
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="{Binding FileName}" ToolTip.Tip="{Binding FilePath}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding OutputPath}" ToolTip.Tip="{Binding OutputPath}"
+                                           IsVisible="{Binding OutputPath, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                           TextTrimming="CharacterEllipsis" Classes="Caption" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                                <SelectableTextBlock Text="{Binding StatusDisplay}" MaxWidth="200"
+                                                     TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding StatusDisplay}" />
+                                <TextBlock Text="{Binding ProgressDisplay}" />
+                            </StackPanel>
+                            <Button Grid.Column="2" Command="{Binding RemoveCommand}" Classes="Quiet" Padding="8,6"
+                                    ToolTip.Tip="{lan:I18n FileEnc.Tooltip_Remove}"
+                                    AutomationProperties.Name="{lan:I18n FileEnc.Tooltip_Remove}">
+                                <ui:FASymbolIcon Symbol="Delete" FontSize="14" />
+                            </Button>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="{StaticResource CardPadding}"
+                  IsVisible="{Binding IsBusy}">
+                <ProgressBar IsIndeterminate="{Binding IsScanning}" Value="{Binding ProgressValue}"
+                             Minimum="0" Maximum="1" Height="6" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Command="{Binding CancelCommand}" Content="{lan:I18n Common.Button_Cancel}" />
+            </Grid>
+            <Button Grid.Row="2" IsVisible="{Binding HasUnfinished}" Command="{Binding ResumeCommand}"
+                    HorizontalAlignment="Right" Margin="{StaticResource CardPadding}"
+                    Content="{lan:I18n Common.Button_ContinuePending}" ToolTip.Tip="{lan:I18n Common.Hint_ContinuePending}" />
+        </Grid>
+    </Border>
+</UserControl>

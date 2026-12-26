@@ -21,30 +21,40 @@ public sealed unsafe partial class VideoTranscodeService
         public readonly double Start;
         public readonly double End;
         public bool VideoEnded;
+        public bool HasVideo { get; private set; }
+        public double ObservedDuration { get; private set; }
         public bool AudioEnded;
         public long NextAudioPts;
         private bool _audioStarted;
 
-        public TrimTimeline(AVFormatContext* input, AVStream* video, VideoTranscodeOptions options, long durationMs, bool hasAudio)
+        public TrimTimeline(AVFormatContext* input, AVStream* video, VideoTranscodeOptions options, long durationMs, bool hasAudio, double? copyStart = null)
         {
             Origin = GetTimelineOrigin(input, video);
-            Start = options.TrimStartSeconds;
+            Start = copyStart ?? options.TrimStartSeconds;
             double duration = durationMs > 0 ? durationMs / 1000.0 : double.PositiveInfinity;
             End = Math.Min(options.TrimEndSeconds ?? duration, duration);
             AudioEnded = !hasAudio;
         }
 
-        public bool KeepVideo(AVFrame* frame, AVRational timeBase, out double position)
+        public bool KeepVideo(AVFrame* frame, AVRational timeBase, out double position, long frameStep = 1)
         {
+            FfmpegFile.CheckFrame(frame);
             position = frame->pts * ffmpeg.av_q2d(timeBase) - Origin;
             if (position + 0.000001 < Start) return false;
             if (position >= End - 0.000001) { VideoEnded = true; return false; }
+            HasVideo = true;
+            if (!double.IsFinite(End))
+            {
+                double length = (frame->duration > 0 ? frame->duration : frameStep) * ffmpeg.av_q2d(timeBase);
+                ObservedDuration = Math.Max(ObservedDuration, position - Start + length);
+            }
             frame->pts -= (long)Math.Round((Origin + Start) / ffmpeg.av_q2d(timeBase));
             return true;
         }
 
-        public bool KeepAudio(AVFrame* frame, AVRational timeBase, EncoderFrameFeeder feeder)
+        public bool KeepAudio(AVFrame* frame, AVRational timeBase, AudioFrameFeeder feeder, double globalOffsetSeconds = 0)
         {
+            FfmpegFile.CheckFrame(frame);
             long pts = frame->best_effort_timestamp != ffmpeg.AV_NOPTS_VALUE ? frame->best_effort_timestamp : NextAudioPts;
             double position = pts * ffmpeg.av_q2d(timeBase) - Origin;
             int samples = frame->nb_samples;
@@ -55,9 +65,11 @@ public sealed unsafe partial class VideoTranscodeService
             int last = double.IsFinite(End)
                 ? (int)Math.Clamp(Math.Ceiling((End - position) * rate - 0.000001), 0, samples) : samples;
             if (last <= first) return false;
+            if (!double.IsFinite(End))
+                ObservedDuration = Math.Max(ObservedDuration, position - Start + last / (double)rate);
             if (!_audioStarted)
             {
-                feeder.SetStartSeconds(Math.Max(0, position + first / (double)rate - Start));
+                feeder.SetStartSeconds(globalOffsetSeconds + Math.Max(0, position + first / (double)rate - Start));
                 _audioStarted = true;
             }
             if (first > 0)

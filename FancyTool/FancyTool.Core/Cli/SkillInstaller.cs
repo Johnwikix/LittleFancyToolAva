@@ -1,3 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
+using FancyToolAva.Utils;
+
 namespace FancyToolAva.Cli;
 
 /// <summary>一家 agent 的技能落点。各家均遵循 Agent Skills 开放标准（技能目录 + SKILL.md）。</summary>
@@ -6,7 +10,7 @@ namespace FancyToolAva.Cli;
 /// <param name="SkillDirectory">技能目录（相对用户主目录，受 FANCYTOOL_SKILL_HOME 重定向）。</param>
 public sealed record SkillAgentTarget(string Name, string Title, string SkillDirectory);
 
-public sealed record SkillInstallResult(string Target, string Path, bool Changed, string Message);
+public sealed record SkillInstallResult(string Target, string Path, bool Changed, string Message, bool Success = true);
 
 /// <summary>
 /// 将 CLI 用法写入本机各主流 agent 的技能目录（同一份 SKILL.md 多处落盘），
@@ -48,152 +52,194 @@ public static class SkillInstaller
     public static SkillAgentTarget? ResolveAgent(string name) =>
         Agents.FirstOrDefault(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase));
 
+    private const string StampPrefix = "<!-- FancyTool content SHA-256 ";
+    private const string AddedSeparator = "<!-- FancyTool inserted a line break before this block -->";
+    private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
+
     /// <summary>安装到指定 agent（null = 全部），可选附加 Qoder AGENTS.md 受管块。</summary>
-    public static async Task<IReadOnlyList<SkillInstallResult>> InstallAsync(
-        IReadOnlyList<SkillAgentTarget>? agents, bool includeQoderAgentsMd, bool zh, bool force, CancellationToken ct = default)
+    public static Task<IReadOnlyList<SkillInstallResult>> InstallAsync(
+        IReadOnlyList<SkillAgentTarget>? agents, bool includeQoderAgentsMd, bool zh, bool force, CancellationToken ct = default) =>
+        ApplyAsync(agents, includeQoderAgentsMd, zh, install: true, force, ct);
+
+    public static Task<IReadOnlyList<SkillInstallResult>> UninstallAsync(
+        IReadOnlyList<SkillAgentTarget>? agents, bool includeQoderAgentsMd, bool zh, CancellationToken ct = default) =>
+        ApplyAsync(agents, includeQoderAgentsMd, zh, install: false, force: false, ct);
+
+    private static async Task<IReadOnlyList<SkillInstallResult>> ApplyAsync(
+        IReadOnlyList<SkillAgentTarget>? agents, bool includeQoderAgentsMd, bool zh, bool install, bool force, CancellationToken ct)
     {
         var results = new List<SkillInstallResult>();
-        foreach (SkillAgentTarget agent in agents ?? Agents)
-            results.Add(await InstallSkillAsync(agent, zh, force, ct).ConfigureAwait(false));
-        if (includeQoderAgentsMd)
-            results.Add(await InstallAgentsFileAsync(zh, ct).ConfigureAwait(false));
+        string? generated = install ? BuildSkill(zh) : null;
+        foreach (var agent in agents ?? Agents)
+        {
+            if (ResolveAgent(agent.Name) != agent) throw new ArgumentException(nameof(agents));
+            string path = Path.Combine(UserHome, agent.SkillDirectory, "SKILL.md");
+            await ApplyOneAsync(agent.Name, path, agent).ConfigureAwait(false);
+        }
+        if (includeQoderAgentsMd) await ApplyOneAsync("agents", AgentsFilePath, null).ConfigureAwait(false);
         return results;
-    }
 
-    public static async Task<IReadOnlyList<SkillInstallResult>> UninstallAsync(
-        IReadOnlyList<SkillAgentTarget>? agents, bool includeQoderAgentsMd, bool zh, CancellationToken ct = default)
-    {
-        var results = new List<SkillInstallResult>();
-        foreach (SkillAgentTarget agent in agents ?? Agents)
-            results.Add(UninstallSkill(agent, zh));
-        if (includeQoderAgentsMd)
-            results.Add(await UninstallAgentsFileAsync(zh, ct).ConfigureAwait(false));
-        return results;
-    }
-
-    private static async Task<SkillInstallResult> InstallSkillAsync(SkillAgentTarget agent, bool zh, bool force, CancellationToken ct)
-    {
-        string path = Path.Combine(UserHome, agent.SkillDirectory, "SKILL.md");
-        // SKILL.md 的 YAML frontmatter 必须从第一行开始；受管标记放在 frontmatter 之后。
-        string document = CommandCatalog.RenderSkillMarkdown(zh).Replace("\r\n", "\n", StringComparison.Ordinal);
-        int frontMatterEnd = document.IndexOf("\n---\n", 4, StringComparison.Ordinal);
-        string content = frontMatterEnd >= 0
-            ? document[..(frontMatterEnd + 5)] + SkillMarker + "\n" + document[(frontMatterEnd + 5)..]
-            : SkillMarker + "\n" + document;
-        content = ToCrlf(content);
-        if (File.Exists(path))
+        async Task ApplyOneAsync(string name, string path, SkillAgentTarget? agent)
         {
-            string existing = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
-            if (string.Equals(ToCrlf(existing), content, StringComparison.Ordinal))
-                return new(agent.Name, path, false, zh ? "技能已是最新版本。" : "Skill is already up to date.");
-            if (!force && !existing.Contains(SkillMarker, StringComparison.Ordinal))
-                return new(agent.Name, path, false, zh
-                    ? "目标位置已存在非受管 SKILL.md；使用 --force 覆盖。"
-                    : "A non-managed SKILL.md already exists; use --force to overwrite.");
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                string? old = await ReadAsync(path, zh, ct).ConfigureAwait(false);
+                string? updated;
+                if (agent is null)
+                {
+                    updated = UpdateAgentsBlock(old, install, zh);
+                }
+                else
+                {
+                    updated = generated;
+                    if (old is not null && !string.Equals(old, updated, StringComparison.Ordinal) &&
+                        !force && !IsUnmodifiedSkill(old))
+                        throw new InvalidDataException(zh
+                            ? "SKILL.md 含用户内容，已保留。如需覆盖，请使用 skill install --force。"
+                            : "SKILL.md contains user content and was preserved. Use skill install --force to replace it.");
+                }
+
+                if (string.Equals(old, updated, StringComparison.Ordinal))
+                {
+                    results.Add(new(name, path, false, install
+                        ? (zh ? "内容已是最新版本。" : "Already up to date.")
+                        : (zh ? "未找到受管内容。" : "No managed content found.")));
+                    return;
+                }
+
+                if (updated is not null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    using var output = new AtomicOutputFile(path, privateFile: true);
+                    await File.WriteAllTextAsync(output.TemporaryPath, updated, Utf8, ct).ConfigureAwait(false);
+                    if (old is not null) await EnsureUnchangedAsync().ConfigureAwait(false);
+                    output.Commit(ct, overwrite: old is not null);
+                }
+                else
+                {
+                    await EnsureUnchangedAsync().ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    File.Delete(path);
+                    if (agent is not null)
+                    {
+                        // 非递归删除仅能清理空目录，用户自建文件和兄弟目录都应保留。
+                        try { Directory.Delete(Path.GetDirectoryName(path)!, recursive: false); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    }
+                }
+                results.Add(new(name, path, true, install
+                    ? (zh ? "已写入受管内容。" : "Managed content written.")
+                    : (zh ? "已移除受管内容。" : "Managed content removed.")));
+
+                async Task EnsureUnchangedAsync()
+                {
+                    if (!string.Equals(await ReadAsync(path, zh, ct).ConfigureAwait(false), old, StringComparison.Ordinal))
+                        throw new IOException(zh ? "文件已被其他进程修改，请重试。" : "The file changed in another process. Retry the command.");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+            {
+                results.Add(new(name, path, false, ex.Message, Success: false));
+            }
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await WriteAtomicAsync(path, content, ct).ConfigureAwait(false);
-        return new(agent.Name, path, true, Msg(zh, $"已写入 {agent.Title} 技能。", $"{agent.Title} skill written."));
     }
 
-    private static async Task<SkillInstallResult> InstallAgentsFileAsync(bool zh, CancellationToken ct)
+    private static async Task<string?> ReadAsync(string path, bool zh, CancellationToken ct)
     {
-        string path = AgentsFilePath;
-        string block = ManagedStart + "\r\n" + ToCrlf(CommandCatalog.RenderAgentsBlock(zh)) + ManagedEnd;
-        string existing = File.Exists(path)
-            ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)
-            : string.Empty;
-        string updated = ReplaceManagedBlock(existing, block);
-        updated = ToCrlf(updated);
-        if (string.Equals(ToCrlf(existing), updated, StringComparison.Ordinal))
-            return new("agents", path, false, zh ? "AGENTS.md 已是最新片段。" : "AGENTS.md already contains the current block.");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await WriteAtomicAsync(path, updated, ct).ConfigureAwait(false);
-        return new("agents", path, true, zh ? "已更新 AGENTS.md 受管片段。" : "AGENTS.md managed block updated.");
+        if (Directory.Exists(path))
+            throw new IOException(zh ? "目标路径是目录。" : "The target path is a directory.");
+        var file = new FileInfo(path);
+        if (!file.Exists) return null;
+        // 原子改名会替换符号链接本身，导致用户维护的共享配置失联。
+        if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException(zh ? "目标是链接或重解析点，已保留。" : "The target is a link or reparse point and was preserved.");
+        // 严格 UTF-8 解码，BOM 仍是正文的一部分。无法无损往返的文件一律保留。
+        byte[] bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+        return Utf8.GetString(bytes);
     }
 
-    private static SkillInstallResult UninstallSkill(SkillAgentTarget agent, bool zh)
+    private static string BuildSkill(bool zh)
     {
-        string path = Path.Combine(UserHome, agent.SkillDirectory, "SKILL.md");
-        if (!File.Exists(path))
-            return new(agent.Name, path, false, Msg(zh, "尚未安装。", "Not installed."));
-        string content = File.ReadAllText(path);
-        if (!content.Contains(SkillMarker, StringComparison.Ordinal))
-            return new(agent.Name, path, false, Msg(zh, "SKILL.md 不是 FancyTool 生成的，保持原样。", "SKILL.md is not managed by FancyTool; left untouched."));
-        File.Delete(path);
-        try
+        string document = CommandCatalog.RenderSkillMarkdown(zh).ReplaceLineEndings("\r\n");
+        int frontMatterEnd = document.IndexOf("\r\n---\r\n", 4, StringComparison.Ordinal);
+        if (frontMatterEnd < 0) throw new InvalidDataException(nameof(CommandCatalog.RenderSkillMarkdown));
+        int start = frontMatterEnd + "\r\n---\r\n".Length;
+        string managed = document.Insert(start, SkillMarker + "\r\n");
+        return managed.Insert(start + SkillMarker.Length + 2, StampPrefix + Digest(managed) + " -->\r\n");
+    }
+
+    private static bool IsUnmodifiedSkill(string content)
+    {
+        string normalized = content.ReplaceLineEndings("\r\n");
+        int marker = normalized.IndexOf(SkillMarker + "\r\n", StringComparison.Ordinal);
+        if (marker < 0) return false;
+        int start = marker + SkillMarker.Length + 2;
+        if (!normalized.AsSpan(start).StartsWith(StampPrefix, StringComparison.Ordinal))
         {
-            string? directory = Path.GetDirectoryName(path);
-            if (directory is not null && Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any())
-                Directory.Delete(directory);
+            // 旧版没有内容摘要。只认 01ea385 的两份原始生成物，未知版本或编辑过的文件需显式覆盖。
+            return Digest(normalized) is
+                "B51EB3F433D09CCE19030708F0383648A666E35392EFFC34371C34485122F4AD" or
+                "CB87C605B791763F82FB48358D65C4D3050CED44FF1249A1E5B2D0CB12BAB881";
         }
-        catch
-        {
-            // best-effort cleanup
-        }
-        return new(agent.Name, path, true, Msg(zh, "已移除。", "Removed."));
+        const string suffix = " -->\r\n";
+        int end = start + StampPrefix.Length + 64;
+        if (normalized.Length < end + suffix.Length || !normalized.AsSpan(end).StartsWith(suffix, StringComparison.Ordinal))
+            return false;
+        string digest = Digest(normalized.Remove(start, end + suffix.Length - start));
+        return normalized.AsSpan(start + StampPrefix.Length, 64).SequenceEqual(digest);
     }
 
-    private static async Task<SkillInstallResult> UninstallAgentsFileAsync(bool zh, CancellationToken ct)
-    {
-        string path = AgentsFilePath;
-        if (!File.Exists(path)) return new("agents", path, false, Msg(zh, "尚未安装。", "Not installed."));
-        string existing = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
-        string updated = RemoveManagedBlock(existing);
-        if (string.Equals(existing, updated, StringComparison.Ordinal))
-            return new("agents", path, false, Msg(zh, "没有 FancyTool 受管片段。", "No managed block found."));
-        if (string.IsNullOrWhiteSpace(updated))
-        {
-            File.Delete(path);
-            return new("agents", path, true, Msg(zh, "已移除受管片段，AGENTS.md 原本只有该片段，文件一并删除。", "Removed the managed block and the now-empty AGENTS.md."));
-        }
-        await WriteAtomicAsync(path, ToCrlf(updated), ct).ConfigureAwait(false);
-        return new("agents", path, true, Msg(zh, "已移除受管片段，用户内容保持原样。", "Managed block removed; the rest of the file is untouched."));
-    }
+    private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(text)));
 
-    private static string Msg(bool zh, string chinese, string english) => zh ? chinese : english;
-
-    private static string ReplaceManagedBlock(string existing, string block)
+    private static string? UpdateAgentsBlock(string? original, bool install, bool zh)
     {
+        string existing = original ?? string.Empty;
         int start = existing.IndexOf(ManagedStart, StringComparison.Ordinal);
-        int end = start < 0 ? -1 : existing.IndexOf(ManagedEnd, start, StringComparison.Ordinal);
-        if (start >= 0 && end >= 0)
+        int end = existing.IndexOf(ManagedEnd, StringComparison.Ordinal);
+        if (start < 0 && end < 0)
         {
-            end += ManagedEnd.Length;
-            return existing[..start] + block + existing[end..];
+            if (!install) return original;
+            bool append = original is not null;
+            return existing + (append ? "\r\n" : "") + Block(zh, append) + "\r\n";
         }
-        if (string.IsNullOrWhiteSpace(existing)) return block + "\r\n";
-        return existing.TrimEnd() + "\r\n\r\n" + block + "\r\n";
-    }
 
-    private static string RemoveManagedBlock(string existing)
-    {
-        int start = existing.IndexOf(ManagedStart, StringComparison.Ordinal);
-        int end = start < 0 ? -1 : existing.IndexOf(ManagedEnd, start, StringComparison.Ordinal);
-        if (start < 0 || end < 0) return existing;
+        // 只允许唯一、配对且独占一行的标记。不能把残留起始标记与后加的终止标记配成一对。
+        if (start < 0 || end <= start ||
+            existing.LastIndexOf(ManagedStart, StringComparison.Ordinal) != start ||
+            existing.LastIndexOf(ManagedEnd, StringComparison.Ordinal) != end ||
+            (start > 0 && existing[start - 1] is not ('\n' or '\uFEFF')))
+            throw Conflict();
         end += ManagedEnd.Length;
-        string prefix = existing[..start].TrimEnd();
-        string suffix = existing[end..].TrimStart();
-        if (prefix.Length == 0) return suffix;
-        if (suffix.Length == 0) return prefix + "\r\n";
-        return prefix + "\r\n\r\n" + suffix;
+        if (end < existing.Length && existing[end] is not ('\r' or '\n')) throw Conflict();
+
+        string current = existing[start..end].ReplaceLineEndings("\r\n");
+        bool addedSeparator = current.Contains(AddedSeparator, StringComparison.Ordinal);
+        // 01ea385 两种语言的原始 AGENTS.md 片段也允许原地升级，编辑过的片段必须保留。
+        if (current != Block(zh, addedSeparator) && current != Block(!zh, addedSeparator) &&
+            Digest(current) is not ("5C3D31C85101CFB144E16252327609A7D1832D1AE45DFF4DBBB8B6FDEEE3CDC7" or
+                                   "63D7E93A2B0831C4CAC365952F953BFB3C8DEF678AA862C606F9530730E46440"))
+            throw Conflict();
+        if (install) return existing[..start] + Block(zh, addedSeparator) + existing[end..];
+
+        string prefix = existing[..start];
+        string suffix = existing[end..];
+        if (suffix.StartsWith("\r\n", StringComparison.Ordinal)) suffix = suffix[2..];
+        else if (suffix.StartsWith('\n')) suffix = suffix[1..];
+        if (addedSeparator && suffix.Length == 0)
+        {
+            if (prefix.EndsWith("\r\n", StringComparison.Ordinal)) prefix = prefix[..^2];
+            else if (prefix.EndsWith('\n')) prefix = prefix[..^1];
+        }
+        if (!addedSeparator && prefix.Length == 0 && suffix.Length == 0) return null;
+        return prefix + suffix;
+
+        InvalidDataException Conflict() => new(zh
+            ? "AGENTS.md 中的标记不完整、重复或片段已编辑，已保留原文件。"
+            : "The AGENTS.md block has unmatched markers, duplicate markers or edits. The file was preserved.");
     }
 
-    private static async Task WriteAtomicAsync(string path, string content, CancellationToken ct)
-    {
-        string temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            await File.WriteAllTextAsync(temporary, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct)
-                .ConfigureAwait(false);
-            File.Move(temporary, path, overwrite: true);
-        }
-        finally
-        {
-            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
-        }
-    }
-
-    private static string ToCrlf(string text) =>
-        text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal);
+    private static string Block(bool zh, bool addedSeparator) =>
+        ManagedStart + "\r\n" + (addedSeparator ? AddedSeparator + "\r\n" : "") +
+        CommandCatalog.RenderAgentsBlock(zh).ReplaceLineEndings("\r\n") + ManagedEnd;
 }

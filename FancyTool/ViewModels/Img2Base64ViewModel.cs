@@ -1,6 +1,3 @@
-using Avalonia;
-using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -11,318 +8,257 @@ using FancyToolAva.Utils;
 
 namespace FancyToolAva.ViewModels;
 
-public partial class Img2Base64ViewModel : ViewModelBase
+public partial class Img2Base64ViewModel(
+    IImageConversionService images,
+    IFileDialogService dialogs,
+    INotificationService notifications) : TextToolViewModelBase(notifications), IDisposable
 {
-    private const int MaxTextBoxChars = 50000;
-    private readonly IImageConversionService _imageConversionService;
-    private readonly IFileDialogService _fileDialogService;
-    private readonly INotificationService _notificationService;
-    private CancellationTokenSource? _cts;
+    private string? _decodedSource;
+    private (long Length, DateTime Modified) _sourceVersion;
 
-    public string ImagePath
-    {
-        get;
-        set => SetProperty(ref field, value);
-    } = string.Empty;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayPath))]
+    public partial string ImagePath { get; private set; } = string.Empty;
 
-    public Bitmap? ImagePreview
-    {
-        get;
-        set => SetProperty(ref field, value);
-    }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasPreview), nameof(DisplayPath))]
+    public partial Bitmap? ImagePreview { get; private set; }
+
+    public bool HasPreview => ImagePreview != null;
+    public string DisplayPath => HasPreview && ImagePath.Length == 0
+        ? LocalizationRegistry.Get("Img2Base64.Title_Decoded") : ImagePath;
 
     public string Base64Input
     {
-        get;
-        set => SetProperty(ref field, value);
-    } = string.Empty;
-
-    public string Base64Output
-    {
-        get;
-        set
-        {
-            if (SetProperty(ref field, value))
-            {
-                OnPropertyChanged(nameof(Base64Preview));
-                OnPropertyChanged(nameof(Base64Length));
-            }
-        }
-    } = string.Empty;
-
-    public string Base64Preview => TruncateBase64(Base64Output);
-
-    public string Base64Length => string.IsNullOrEmpty(Base64Output)
-        ? string.Empty
-        : LocalizationRegistry.Get("Img2Base64.Label_CharCount", Base64Output.Length);
-
-    public bool IsBusy
-    {
-        get => field;
-        set
-        {
-            if (SetProperty(ref field, value))
-            {
-                UploadImageCommand.NotifyCanExecuteChanged();
-                EncodeCommand.NotifyCanExecuteChanged();
-                DecodeCommand.NotifyCanExecuteChanged();
-                DecodeFromClipboardCommand.NotifyCanExecuteChanged();
-                DecodeFromFileCommand.NotifyCanExecuteChanged();
-                CopyBase64Command.NotifyCanExecuteChanged();
-                SaveDecodedImageCommand.NotifyCanExecuteChanged();
-            }
-        }
+        get => InputText;
+        set => InputText = value;
     }
 
-    public Img2Base64ViewModel(
-        IImageConversionService imageConversionService,
-        IFileDialogService fileDialogService,
-        INotificationService notificationService)
+    protected override void OnInputChanged()
     {
-        _imageConversionService = imageConversionService;
-        _fileDialogService = fileDialogService;
-        _notificationService = notificationService;
+        OnPropertyChanged(nameof(Base64Input));
+        DecodeCommand.NotifyCanExecuteChanged();
     }
 
-    [RelayCommand(CanExecute = nameof(CanUpload))]
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Base64Preview), nameof(Base64Length), nameof(HasOutput))]
+    public partial string Base64Output { get; private set; } = string.Empty;
+
+    public bool HasOutput => Base64Output.Length > 0;
+    public string Base64Preview => Base64Output.Length <= 165 ? Base64Output
+        : Base64Output[..80] + "\n...\n" + Base64Output[^80..];
+
+    public string Base64Length => HasOutput
+        ? LocalizationRegistry.Get("Img2Base64.Label_CharCount", Base64Output.Length) : string.Empty;
+
+    protected override void NotifyCommands()
+    {
+        UploadImageCommand.NotifyCanExecuteChanged();
+        EncodeCommand.NotifyCanExecuteChanged();
+        DecodeCommand.NotifyCanExecuteChanged();
+        DecodeFromClipboardCommand.NotifyCanExecuteChanged();
+        DecodeFromFileCommand.NotifyCanExecuteChanged();
+        CopyBase64Command.NotifyCanExecuteChanged();
+        SaveDecodedImageCommand.NotifyCanExecuteChanged();
+        CancelCommand.NotifyCanExecuteChanged();
+    }
+
+    private bool CanStart() => CanRun();
+    private bool CanEncode() => CanRun() && ImagePath.Length != 0;
+    private bool CanDecode() => CanRun() && !string.IsNullOrWhiteSpace(Base64Input);
+    private bool CanCopy() => CanRun() && HasOutput;
+    private bool CanSave() => CanRun() && HasPreview;
+    private bool CanCancel() => IsBusy && CanCancelOperation;
+
+    [RelayCommand(CanExecute = nameof(CanCancel))]
+    private void Cancel()
+    {
+        CancelOperation();
+        CancelCommand.NotifyCanExecuteChanged();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanStart))]
     private async Task UploadImage()
     {
-        IReadOnlyList<FilePickerFileType> filters = [new(LocalizationRegistry.Get("Img2Base64.Picker_SelectImage")) { Patterns = ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp", "*.webp", "*.tiff"] }];
-        string? path = await _fileDialogService.PickOpenFileAsync(LocalizationRegistry.Get("Img2Base64.Picker_SelectImage"), filters);
-        if (path == null) return;
-
-        await LoadImageFromPathAsync(path);
+        if (!CanStart()) return;
+        string title = LocalizationRegistry.Get("Img2Base64.Picker_SelectImage");
+        var filter = new FilePickerFileType(title)
+        {
+            Patterns = BatchInputFormats.Image.Select(x => "*" + x).Order().ToArray()
+        };
+        string? path = await dialogs.PickOpenFileAsync(title, [filter]);
+        if (path != null) await LoadImageFromPathAsync(path);
     }
 
-    public async Task LoadImageFromPathAsync(string path)
+    public Task LoadImageFromPathAsync(string path)
     {
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        try
+        if (!CanStart()) return Task.CompletedTask;
+        ClearPreview();
+        return RunOperationAsync(async ct =>
         {
+            var version = await Task.Run(() => ReadVersion(path), ct);
+            byte[]? bytes = await images.LoadPreviewPngAsync(path, ct);
+            return (version, bytes);
+        }, loaded =>
+        {
+            var preview = CreatePreview(loaded.bytes);
+            _sourceVersion = loaded.version;
             ImagePath = path;
-            SetImagePreview(ImagePreviewHelper.ToBitmap(await _imageConversionService.LoadPreviewPngAsync(path, _cts.Token)));
+            ImagePreview = preview;
             Base64Input = string.Empty;
-            Base64Output = string.Empty;
-        }
-        catch (OperationCanceledException) { }
-        finally
-        {
-            IsBusy = false;
-        }
+        }, "Img2Base64.Msg_ReadFailed");
+    }
+
+    private static (long, DateTime) ReadVersion(string path)
+    {
+        var file = new FileInfo(path);
+        if (file.Length > ImageConversionService.MaxBase64Bytes)
+            throw new InvalidDataException(LocalizationRegistry.Get("Img2Base64.Msg_InputTooLarge"));
+        return (file.Length, file.LastWriteTimeUtc);
+    }
+
+    private async Task VerifySourceAsync(CancellationToken ct)
+    {
+        string path = ImagePath;
+        if (await Task.Run(() => ReadVersion(path), ct) != _sourceVersion)
+            throw new IOException(LocalizationRegistry.Get("Img2Base64.Msg_SourceChanged"));
     }
 
     [RelayCommand(CanExecute = nameof(CanEncode))]
-    private async Task Encode()
+    private Task Encode()
     {
-        if (string.IsNullOrEmpty(ImagePath))
+        if (!CanEncode()) return Task.CompletedTask;
+        Base64Output = string.Empty;
+        string path = ImagePath;
+        return RunOperationAsync(async ct =>
         {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_UploadFirst"));
-            return;
-        }
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        try
+            await VerifySourceAsync(ct);
+            string? text = await images.ImageToBase64Async(path, ct);
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrEmpty(text))
+                throw new InvalidDataException(LocalizationRegistry.Get("ImageConvert.Msg_DecodeFailed"));
+            bool copied = await ClipboardHelper.TrySetTextAsync(text);
+            return (text, copied);
+        }, result =>
         {
-            string? base64 = await _imageConversionService.ImageToBase64Async(ImagePath, _cts.Token);
-            if (base64 != null)
-            {
-                Base64Output = base64;
-                await ClipboardHelper.SetTextAsync(base64);
-                _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_CharCountCopied", base64.Length));
-            }
-        }
-        catch (OperationCanceledException) { }
-        finally
-        {
-            IsBusy = false;
-        }
+            Base64Output = result.text;
+            ReportCopy(result.copied, LocalizationRegistry.Get("Img2Base64.Msg_CharCountCopied", result.text.Length));
+        }, "Img2Base64.Msg_EncodeFailed");
     }
 
     [RelayCommand(CanExecute = nameof(CanDecode))]
-    private async Task Decode()
-    {
-        if (string.IsNullOrEmpty(Base64Input))
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_NeedInput"));
-            return;
-        }
+    private Task Decode() => CanDecode()
+        ? DecodeAsync(_ => Task.FromResult<string?>(Base64Input), "Img2Base64.Msg_DecodeFailInput")
+        : Task.CompletedTask;
 
-        if (Base64Input.Length > MaxTextBoxChars)
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_TooLongTip", Base64Input.Length));
-            return;
-        }
+    [RelayCommand(CanExecute = nameof(CanStart))]
+    private Task DecodeFromClipboard() => DecodeAsync(ClipboardHelper.ReadTextAsync, "Img2Base64.Msg_DecodeFailClipboard");
 
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        try
-        {
-            SetImagePreview(ImagePreviewHelper.ToBitmap(await _imageConversionService.Base64ToPreviewPngAsync(Base64Input, _cts.Token)));
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_Decoded"));
-        }
-        catch (OperationCanceledException) { }
-        catch
-        {
-            _notificationService.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_DecodeFailInput"));
-        }
-        finally
-        {
-            IsBusy = false;
-        }
-    }
-
-    [RelayCommand(CanExecute = nameof(CanDecodeFromClipboard))]
-    private async Task DecodeFromClipboard()
-    {
-        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop
-            || desktop.MainWindow?.Clipboard is not { } clipboard)
-        {
-            _notificationService.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardFail"));
-            return;
-        }
-
-        IAsyncDataTransfer? data = await clipboard.TryGetDataAsync();
-        if (data is null)
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardNoData"));
-            return;
-        }
-
-        using (data)
-        {
-            IAsyncDataTransferItem? textItem = data.Items
-                .FirstOrDefault(i => i.Formats.Contains(DataFormat.Text));
-
-            if (textItem is null)
-            {
-                _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardNoText"));
-                return;
-            }
-
-            object? raw = await textItem.TryGetRawAsync(DataFormat.Text);
-            if (raw is not string text || string.IsNullOrWhiteSpace(text))
-            {
-                _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardEmpty"));
-                return;
-            }
-
-            _cts?.Cancel();
-            _cts = new CancellationTokenSource();
-            IsBusy = true;
-            try
-            {
-                SetImagePreview(ImagePreviewHelper.ToBitmap(await _imageConversionService.Base64ToPreviewPngAsync(text, _cts.Token)));
-                _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_Decoded"));
-            }
-            catch (OperationCanceledException) { }
-            catch
-            {
-                _notificationService.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_DecodeFailClipboard"));
-            }
-            finally
-            {
-                IsBusy = false;
-            }
-        }
-    }
-
-    [RelayCommand(CanExecute = nameof(CanDecodeFromFile))]
+    [RelayCommand(CanExecute = nameof(CanStart))]
     private async Task DecodeFromFile()
     {
-        IReadOnlyList<FilePickerFileType> filters = [new("Base64 Files") { Patterns = ["*.txt", "*.b64", "*.base64", "*.b64txt"] }];
-        string? path = await _fileDialogService.PickOpenFileAsync(LocalizationRegistry.Get("Img2Base64.Picker_SelectBase64File"), filters);
+        if (!CanStart()) return;
+        string title = LocalizationRegistry.Get("Img2Base64.Picker_SelectBase64File");
+        string? path = await dialogs.PickOpenFileAsync(title,
+            [new(title) { Patterns = ["*.txt", "*.b64", "*.base64", "*.b64txt"] }]);
         if (path == null) return;
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        try
+        await DecodeAsync(ct => Task.Run<string?>(async () =>
         {
-            string text = await File.ReadAllTextAsync(path, _cts.Token);
-            if (string.IsNullOrWhiteSpace(text))
+            using var input = File.OpenRead(path);
+            if (input.Length > ImageConversionService.MaxBase64Chars)
+                throw new InvalidDataException(LocalizationRegistry.Get("Img2Base64.Msg_InputTooLarge"));
+            using var reader = new StreamReader(input);
+            return await reader.ReadToEndAsync(ct);
+        }, ct), "Img2Base64.Msg_DecodeFileError");
+    }
+
+    private Task DecodeAsync(Func<CancellationToken, Task<string?>> read, string errorKey)
+    {
+        if (!CanStart()) return Task.CompletedTask;
+        ClearPreview();
+        return RunOperationAsync(async ct =>
+        {
+            string? text = await read(ct);
+            ct.ThrowIfCancellationRequested();
+            byte[]? bytes = string.IsNullOrWhiteSpace(text) ? null : await images.Base64ToPreviewPngAsync(text, ct);
+            return (text, bytes);
+        }, result =>
+        {
+            if (string.IsNullOrWhiteSpace(result.text))
             {
-                _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardEmpty"));
+                Notifications.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardNoText"));
                 return;
             }
-
-            SetImagePreview(ImagePreviewHelper.ToBitmap(await _imageConversionService.Base64ToPreviewPngAsync(text.Trim(), _cts.Token)));
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_Decoded"));
-        }
-        catch (OperationCanceledException) { }
-        catch
-        {
-            _notificationService.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_DecodeFailFile"));
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+            // 长文本的编辑器只排版首尾。保存取已解码的同一份原文，后续编辑不会改变预览的来源。
+            ImagePreview = CreatePreview(result.bytes);
+            _decodedSource = result.text;
+            Base64Input = result.text;
+            Notifications.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_Decoded"));
+        }, errorKey);
     }
 
-    [RelayCommand(CanExecute = nameof(CanCopyBase64))]
-    private async Task CopyBase64()
+    private static Bitmap CreatePreview(byte[]? bytes) => ImagePreviewHelper.ToBitmap(bytes)
+        ?? throw new InvalidDataException(LocalizationRegistry.Get("ImageConvert.Msg_DecodeFailed"));
+
+    [RelayCommand(CanExecute = nameof(CanCopy))]
+    private Task CopyBase64() => !CanCopy() ? Task.CompletedTask :
+        RunOperationAsync(_ => ClipboardHelper.TrySetTextAsync(Base64Output),
+            copied => ReportCopy(copied, LocalizationRegistry.Get("Img2Base64.Msg_Copied")), "Img2Base64.Msg_ClipboardFail");
+
+    private void ReportCopy(bool copied, string success)
     {
-        if (string.IsNullOrEmpty(Base64Output))
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_NoCopyData"));
-            return;
-        }
-
-        await ClipboardHelper.SetTextAsync(Base64Output);
-        _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_Copied"));
+        if (copied) Notifications.ShowSuccess(success);
+        else Notifications.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_ClipboardFail"));
     }
 
-    [RelayCommand(CanExecute = nameof(CanSaveDecodedImage))]
+    [RelayCommand(CanExecute = nameof(CanSave))]
     private async Task SaveDecodedImage()
     {
-        if (ImagePreview == null)
+        if (!CanSave()) return;
+        string? path = await dialogs.PickSaveFileAsync(LocalizationRegistry.Get("Img2Base64.Picker_SaveImage"),
+            "decoded.png", [new(LocalizationRegistry.Get("Img2Base64.Picker_Png")) { Patterns = ["*.png"] }]);
+        if (path == null || !CanSave()) return;
+        // 保存对话框只确认过原路径，自动补后缀不能顺带覆盖另一张图片。
+        bool overwrite = Path.HasExtension(path);
+        if (!overwrite) path += ".png";
+        if (!Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase))
         {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_NoImageToSave"));
+            Notifications.ShowWarn(LocalizationRegistry.Get("Img2Base64.Msg_PngOnly"));
             return;
         }
-
-        IReadOnlyList<FilePickerFileType> filters = [new("PNG Image") { Patterns = ["*.png"] }];
-        string? path = await _fileDialogService.PickSaveFileAsync(LocalizationRegistry.Get("Img2Base64.Picker_SaveImage"), "decoded.png", filters);
-        if (path == null) return;
-
-        try
+        await RunOperationAsync(async ct =>
         {
-            ImagePreview.Save(path);
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_ImageSaved", path));
-        }
-        catch (Exception ex)
-        {
-            _notificationService.ShowError(LocalizationRegistry.Get("Img2Base64.Msg_SaveFail", ex.Message));
-        }
+            if (_decodedSource is { } text)
+            {
+                byte[] png = await images.Base64ToPngAsync(text, ct);
+                using var output = new AtomicOutputFile(path);
+                await File.WriteAllBytesAsync(output.TemporaryPath, png, ct);
+                output.Commit(ct, overwrite);
+            }
+            else
+            {
+                await VerifySourceAsync(ct);
+                await images.ConvertImageFormatAsync(ImagePath, path, "png", ct, overwrite: overwrite);
+            }
+            return path;
+        }, saved => Notifications.ShowSuccess(LocalizationRegistry.Get("Img2Base64.Msg_ImageSaved", saved)),
+            "Img2Base64.Msg_SaveFail");
     }
 
-    private static string TruncateBase64(string base64)
+    private void ClearPreview()
     {
-        const int edgeChars = 80;
-        if (string.IsNullOrEmpty(base64) || base64.Length <= edgeChars * 2 + 3)
-            return base64 ?? string.Empty;
-
-        return base64[..edgeChars] + "\n...\n" + base64[^edgeChars..];
-    }
-
-    private bool CanUpload() => !IsBusy;
-    private bool CanEncode() => !IsBusy && !string.IsNullOrEmpty(ImagePath);
-    private bool CanDecode() => !IsBusy && !string.IsNullOrEmpty(Base64Input);
-    private bool CanDecodeFromClipboard() => !IsBusy;
-    private bool CanDecodeFromFile() => !IsBusy;
-    private bool CanCopyBase64() => !IsBusy && !string.IsNullOrEmpty(Base64Output);
-    private bool CanSaveDecodedImage() => !IsBusy && ImagePreview != null;
-
-    private void SetImagePreview(Bitmap? newPreview)
-    {
-        var old = ImagePreview;
+        _decodedSource = null;
+        ImagePath = string.Empty;
+        Base64Output = string.Empty;
+        var prior = ImagePreview;
         ImagePreview = null;
-        old?.Dispose();
-        ImagePreview = newPreview;
+        prior?.Dispose();
+    }
+
+    public void Dispose()
+    {
+        _ = StopAsync();
+        ClearPreview();
+        Base64Input = string.Empty;
     }
 }

@@ -1,7 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FancyToolAva.ViewModels"
-             xmlns:helpers="using:FancyToolAva.Helpers"
              xmlns:controls="using:FancyToolAva.Views.Controls"
              xmlns:lan="clr-namespace:Lang.Avalonia.MarkupExtensions;assembly=Lang.Avalonia"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -10,176 +9,99 @@
              x:Class="FancyToolAva.Views.SerialPortView"
              x:DataType="vm:SerialPortViewModel">
 
-    <UserControl.Resources>
-        <helpers:InverseBoolConverter x:Key="Inv" />
-    </UserControl.Resources>
-
-    <Grid RowDefinitions="Auto,*,Auto"
-          Margin="{StaticResource PageMargin}">
-
-        <controls:ToolPageHeader Grid.Row="0"
-                                 Title="{lan:I18n Serial.Title}"
-                                 Subtitle="{lan:I18n Serial.Subtitle}">
+    <Grid RowDefinitions="Auto,*,Auto" Margin="{StaticResource PageMargin}">
+        <controls:ToolPageHeader Title="{lan:I18n Serial.Title}" Subtitle="{lan:I18n Serial.Subtitle}">
             <controls:ToolPageHeader.Actions>
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="{StaticResource CardSpacing}" VerticalAlignment="Center">
                     <controls:StatusPill Status="{Binding CurrentSession.ConnectionStatus}"
-                                         Text="{Binding CurrentSession.ConnectionStatus, Converter={StaticResource StatusTextConverter}}"
-                                         Detail="{Binding CurrentSession.StatusDetail}" />
+                                         Text="{Binding CurrentSession.StateText}"
+                                         ToolTip.Tip="{Binding CurrentSession.StatusDetail}" />
                 </StackPanel>
             </controls:ToolPageHeader.Actions>
         </controls:ToolPageHeader>
 
-        <Grid Grid.Row="1" ColumnDefinitions="320,3*" Margin="0,8,0,0">
-
-            <ScrollViewer Grid.Column="0"
-                          VerticalScrollBarVisibility="Auto"
-                          Margin="0">
-                <StackPanel Spacing="4">
-                    <Border Classes="ToolCard">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Serial.Group_PortSettings}" />
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_Port}" />
-                            <ComboBox HorizontalAlignment="Stretch"
-                                      ItemTemplate="{StaticResource SessionChoiceItemTemplate}"
-                                      SelectionBoxItemTemplate="{StaticResource SessionChoiceBoxTemplate}"
-                                      ItemsSource="{Binding Choices}"
-                                      SelectedItem="{Binding SelectedChoice, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_BaudRate}" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding BaudRates}"
-                                          SelectedIndex="{Binding CurrentSession.BaudRateIndex, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_Parity}" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding Parities}"
-                                          SelectedIndex="{Binding CurrentSession.ParityIndex, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_DataBits}" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding DataBitsList}"
-                                          SelectedIndex="{Binding CurrentSession.DataBitsIndex, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_StopBits}" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding StopBitsList}"
-                                          SelectedIndex="{Binding CurrentSession.StopBitsIndex, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_Encoding}" />
-                                <ComboBox HorizontalAlignment="Stretch"
+        <Grid Grid.Row="1" ColumnDefinitions="320,*" ColumnSpacing="{StaticResource CardSpacing}" Margin="0,8,0,0">
+            <Border Classes="ToolCard">
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="{StaticResource StackSpacing}">
+                    <StackPanel Spacing="{StaticResource StackSpacing}">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Classes="SectionHeader" Margin="0" VerticalAlignment="Center"
+                                       Text="{lan:I18n Serial.Group_PortSettings}" />
+                            <Button Grid.Column="1" Classes="Quiet" Command="{Binding RefreshPortsCommand}"
+                                    Content="{lan:I18n Serial.Button_RefreshPorts}" />
+                        </Grid>
+                        <ComboBox HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  AutomationProperties.Name="{lan:I18n Serial.Label_Port}"
+                                  ToolTip.Tip="{Binding SelectedChoice.DisplayName}"
+                                  ItemTemplate="{StaticResource SessionChoiceItemTemplate}"
+                                  SelectionBoxItemTemplate="{StaticResource SessionChoiceItemTemplate}"
+                                  ItemsSource="{Binding Choices}"
+                                  SelectedItem="{Binding SelectedChoice, Mode=TwoWay}" />
+                    </StackPanel>
+                    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="{StaticResource StackSpacing}">
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}" IsEnabled="{Binding CurrentSession.CanStart}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_BaudRate}" />
+                                    <ComboBox AutomationProperties.Name="{lan:I18n Serial.Label_BaudRate}" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding BaudRates}"
+                                              SelectedIndex="{Binding CurrentSession.BaudRateIndex, Mode=TwoWay}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_Parity}" />
+                                    <ComboBox AutomationProperties.Name="{lan:I18n Serial.Label_Parity}" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding Parities}"
+                                              SelectedIndex="{Binding CurrentSession.ParityIndex, Mode=TwoWay}" />
+                                </StackPanel>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}" IsEnabled="{Binding CurrentSession.CanStart}">
+                                <StackPanel>
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_DataBits}" />
+                                    <ComboBox AutomationProperties.Name="{lan:I18n Serial.Label_DataBits}" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding DataBitsList}"
+                                              SelectedIndex="{Binding CurrentSession.DataBitsIndex, Mode=TwoWay}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_StopBits}" />
+                                    <ComboBox AutomationProperties.Name="{lan:I18n Serial.Label_StopBits}" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding StopBitsList}"
+                                              SelectedIndex="{Binding CurrentSession.StopBitsIndex, Mode=TwoWay}" />
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel>
+                                <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_Encoding}" />
+                                <ComboBox AutomationProperties.Name="{lan:I18n Serial.Label_Encoding}" HorizontalAlignment="Stretch"
                                           ItemsSource="{Binding Encodings}"
                                           SelectedIndex="{Binding CurrentSession.EncodingIndex, Mode=TwoWay}" />
                             </StackPanel>
-                            <StackPanel Classes="ActionBar">
-                                <Button Command="{Binding RefreshPortsCommand}" Content="{lan:I18n Serial.Button_RefreshPorts}" />
-                                <Button Command="{Binding CurrentSession.ConnectCommand}"
-                                        Classes="Primary"
-                                        Content="{lan:I18n Serial.Button_Connect}"
-                                        IsEnabled="{Binding CurrentSession.IsConnected, Converter={StaticResource Inv}}" />
-                                <Button Command="{Binding CurrentSession.DisconnectCommand}"
-                                        Classes="Danger"
-                                        Content="{lan:I18n Serial.Button_Disconnect}"
-                                        IsEnabled="{Binding CurrentSession.IsConnected}" />
-	                            <Button Grid.Column="1"
-			                            Command="{Binding CloseSessionCommand}"
-                                            IsEnabled="{Binding CanCloseSession}"
-                                        Content="{lan:I18n Serial.Button_CloseSession}" />
-                            </StackPanel>
+                            <Expander Header="{lan:I18n Serial.Group_Options}" HorizontalAlignment="Stretch"
+                                      HorizontalContentAlignment="Stretch">
+                                <StackPanel Spacing="{StaticResource StackSpacing}">
+                                    <controls:TerminalSendOptions DataContext="{Binding CurrentSession}" />
+                                    <Grid ColumnDefinitions="*,*" ColumnSpacing="{StaticResource StackSpacing}">
+                                        <CheckBox Content="{lan:I18n Serial.Option_RTS}" IsChecked="{Binding CurrentSession.IsRtsEnabled, Mode=TwoWay}" />
+                                        <CheckBox Grid.Column="1" Content="{lan:I18n Serial.Option_DTR}" IsChecked="{Binding CurrentSession.IsDtrEnabled, Mode=TwoWay}" />
+                                    </Grid>
+                                    <StackPanel>
+                                        <TextBlock Classes="FieldLabel" TextWrapping="Wrap" Text="{lan:I18n Serial.Label_FrameBreak}" />
+                                        <NumericUpDown Minimum="10" Maximum="500" AutomationProperties.Name="{lan:I18n Serial.Label_FrameBreak}"
+                                                       Value="{Binding CurrentSession.FrameBreakInterval, Mode=TwoWay}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Expander>
                         </StackPanel>
-                    </Border>
-
-                    <Border Classes="ToolCard">
-                        <StackPanel Classes="ToolCardContent" Spacing="4">
-                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Serial.Group_Options}" />
-                            <CheckBox Content="{lan:I18n Serial.Option_HexSend}" IsChecked="{Binding CurrentSession.IsHexSend, Mode=TwoWay}" />
-                            <CheckBox Content="{lan:I18n Serial.Option_HexDisplay}" IsChecked="{Binding CurrentSession.IsHexDisplay, Mode=TwoWay}" />
-                            <CheckBox Content="{lan:I18n Serial.Option_RTS}" IsChecked="{Binding CurrentSession.IsRtsEnabled, Mode=TwoWay}" />
-                            <CheckBox Content="{lan:I18n Serial.Option_DTR}" IsChecked="{Binding CurrentSession.IsDtrEnabled, Mode=TwoWay}" />
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_FrameBreak}" />
-                                <NumericUpDown Minimum="10" Maximum="500"
-                                               Value="{Binding CurrentSession.FrameBreakInterval, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="FormRow">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_PollInterval}" />
-                                <NumericUpDown Minimum="1" Value="{Binding CurrentSession.PollInterval, Mode=TwoWay}" />
-                            </StackPanel>
-                            <CheckBox Content="{lan:I18n Serial.Option_EnableSendCount}" IsChecked="{Binding CurrentSession.EnableSendCount, Mode=TwoWay}" />
-                            <StackPanel Classes="FormRow"
-                                        IsVisible="{Binding CurrentSession.EnableSendCount}">
-                                <TextBlock Classes="FieldLabel" Text="{lan:I18n Serial.Label_SendCount}" />
-                                <NumericUpDown Minimum="1" Maximum="999999"
-                                               Value="{Binding CurrentSession.SendCount, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Classes="ActionBar">
-                                <Button Command="{Binding CurrentSession.StartPollingCommand}"
-                                        Content="{lan:I18n Serial.Button_TimedSend}"
-                                        IsEnabled="{Binding CurrentSession.IsPolling, Converter={StaticResource Inv}}" />
-                                <Button Command="{Binding CurrentSession.StopPollingCommand}"
-                                        Classes="Danger"
-                                        Content="{lan:I18n Common.Button_Stop}"
-                                        IsEnabled="{Binding CurrentSession.IsPolling}" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </ScrollViewer>
-
-            <Grid Grid.Column="1" RowDefinitions="3*,8,2*" Margin="10,0,0,0">
-
-                <Border Grid.Row="0" Classes="ToolCard" Padding="0">
-                    <Grid RowDefinitions="Auto,*,Auto">
-                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,8">
-                            <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n Serial.Group_Log}" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
-                                <ToggleButton Classes="Quiet" Content="{lan:I18n Serial.Button_MergedLog}" IsChecked="{Binding IsMergedLog, Mode=TwoWay}" />
-                                <Button Classes="Quiet" Command="{Binding ClearLogCommand}" Content="{lan:I18n Common.Button_Clear}" />
-                                <Button Classes="Quiet" Command="{Binding SaveLogCommand}" Content="{lan:I18n Serial.Button_SaveData}" />
-                            </StackPanel>
-                        </Grid>
-                        <controls:LogBufferView Grid.Row="1" Margin="12,0,12,0"
-                                                 IsVisible="{Binding IsMergedLog, Converter={StaticResource Inv}}"
-                                                 Entries="{Binding CurrentSession.Log.Entries}" />
-                        <controls:LogBufferView Grid.Row="1" Margin="12,0,12,0"
-                                                 IsVisible="{Binding IsMergedLog}"
-                                                 Entries="{Binding MergedLog.Entries}" />
-                        <Border Grid.Row="2" Background="{DynamicResource SubtleFillColorTertiaryBrush}"
-                                Padding="16,6" Margin="12,0,12,12" CornerRadius="4">
-                            <TextBlock Classes="Caption">
-                                <Run Text="{lan:I18n Serial.Label_BufferUsage}" />
-                                <Run Text="{Binding BufferUsageCount}" />
-                                <Run Text=" / " />
-                                <Run Text="{Binding BufferUsageMax}" />
-                                <Run Text="{lan:I18n Serial.Label_BufferLines}" />
-                            </TextBlock>
-                        </Border>
-                    </Grid>
-                </Border>
-
-                <Border Grid.Row="2" Classes="ToolCard" Padding="0">
-                    <Grid RowDefinitions="Auto,*,Auto">
-                        <TextBlock Grid.Row="0" Classes="SectionHeader" Text="{lan:I18n Serial.Group_Send}" Margin="16,12,16,8" />
-                        <TextBox Grid.Row="1"
-                                 Classes="TerminalInput"
-                                 Margin="16,0,16,8"
-                                 Text="{Binding CurrentSession.SendText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                        <StackPanel Grid.Row="2" Classes="ActionBar" Margin="16,0,16,12">
-                            <Button Command="{Binding SendCommand}"
-                                    Classes="Primary"
-                                    Content="{lan:I18n Common.Button_Send}"
-                                    IsEnabled="{Binding CanSend}" />
-                            <CheckBox Content="{lan:I18n Session.Label_SendAllSessions}"
-                                      IsChecked="{Binding SendToAll, Mode=TwoWay}" />
-                        </StackPanel>
-                    </Grid>
-                </Border>
-            </Grid>
+                    </ScrollViewer>
+                    <WrapPanel Grid.Row="2">
+                        <Button Command="{Binding CurrentSession.ConnectCommand}" Classes="Primary" Margin="0,4,8,0"
+                                Content="{lan:I18n Serial.Button_Connect}" />
+                        <Button Command="{Binding CurrentSession.DisconnectCommand}" Classes="Danger" Margin="0,4,8,0"
+                                Content="{lan:I18n Serial.Button_Disconnect}" />
+                        <Button Command="{Binding CloseSessionCommand}" Margin="0,4,0,0"
+                                Content="{lan:I18n Serial.Button_CloseSession}" />
+                    </WrapPanel>
+                </Grid>
+            </Border>
+            <controls:TerminalWorkspace Grid.Column="1" />
         </Grid>
 
         <controls:TerminalStatusBar Grid.Row="2"

@@ -1,4 +1,4 @@
-﻿<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FancyToolAva.ViewModels"
              xmlns:models="clr-namespace:FancyToolAva.Models;assembly=FancyTool.Core"
@@ -10,6 +10,11 @@
              mc:Ignorable="d"
              x:Class="FancyToolAva.Views.VideoTranscodeView"
              x:DataType="vm:VideoTranscodeViewModel">
+    <UserControl.Resources>
+        <DataTemplate x:Key="MediaOptionTemplate" x:DataType="vm:MediaOption">
+            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+        </DataTemplate>
+    </UserControl.Resources>
     <UserControl.Styles>
         <Style Selector="TabControl#ParamTabs TabItem">
             <Setter Property="FontSize" Value="13" />
@@ -26,7 +31,7 @@
             </StackPanel>
         </Grid>
         <ScrollViewer Grid.Row="1" x:Name="BodyScroll" Margin="0,16,0,0" SizeChanged="OnBodySizeChanged" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <Grid x:Name="BodyGrid" ColumnDefinitions="360,16,*" Height="560">
+        <Grid x:Name="BodyGrid" ColumnDefinitions="360,16,*">
             <ScrollViewer x:Name="SettingsPanel" Grid.Column="0" VerticalScrollBarVisibility="Auto">
                 <Border Classes="ToolCard">
                     <StackPanel Classes="ToolCardContent" Spacing="14">
@@ -37,10 +42,11 @@
                             <TextBlock Text="{Binding FfmpegStatusText}" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
                         </Border>
 
-                        <!-- Output Preset -->
-                        <StackPanel Classes="FormRow">
+                        <!-- 应用预设会切换插帧模式，等待安装完成后再允许修改。 -->
+                        <StackPanel Classes="FormRow" IsEnabled="{Binding !IsInterpolationInstalling}">
                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_Preset}" />
-                            <ComboBox IsEnabled="{Binding !IsBusy}" HorizontalAlignment="Stretch" ItemsSource="{Binding HandbrakePresetLabels}" SelectedItem="{Binding SelectedHandbrakePreset, Mode=TwoWay}" />
+                            <ComboBox IsEnabled="{Binding !IsBusy}" HorizontalAlignment="Stretch" ItemsSource="{Binding HandbrakePresetOptions}" SelectedIndex="{Binding HandbrakePresetIndex, Mode=TwoWay}"
+                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeHandbrakePreset" />
                         </StackPanel>
 
                         <!-- Compact parameter tabs keep space available for the preview. -->
@@ -55,11 +61,13 @@
                                         </StackPanel>
                                         <StackPanel Grid.Column="2" Grid.Row="0" Spacing="4">
                                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_VideoCodec}" FontSize="12" Opacity="0.8" />
-                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding FilteredVideoCodecs}" SelectedItem="{Binding SelectedVideoCodec, Mode=TwoWay}" />
+                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding VideoCodecOptions}" SelectedItem="{Binding SelectedVideoOption, Mode=TwoWay}"
+                                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeVideoCodec" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="0" Grid.Row="2" Spacing="4">
+                                        <StackPanel Grid.Column="0" Grid.ColumnSpan="3" Grid.Row="2" Spacing="4" IsEnabled="{Binding !IsVideoCopyMode}">
                                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_PresetLevel}" FontSize="12" Opacity="0.8" />
-                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding PresetLabels}" SelectedItem="{Binding SelectedPreset, Mode=TwoWay}" />
+                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding PresetOptions}" SelectedIndex="{Binding PresetIndex, Mode=TwoWay}"
+                                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodePreset" />
                                         </StackPanel>
                                     </Grid>
                                     <TextBlock Text="{lan:I18n VideoTranscode.Hint_CopyMode}" FontSize="11" Opacity="0.6" TextWrapping="Wrap"
@@ -72,7 +80,8 @@
                                 <StackPanel Spacing="10" Margin="0,10,0,0" IsEnabled="{Binding !IsGifMode}">
                                     <StackPanel Spacing="4">
                                         <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_AudioCodec}" FontSize="12" Opacity="0.8" />
-                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding FilteredAudioCodecs}" SelectedItem="{Binding SelectedAudioCodec, Mode=TwoWay}" />
+                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding AudioCodecOptions}" SelectedItem="{Binding SelectedAudioOption, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeAudioCodec" />
                                         <TextBlock Text="{lan:I18n VideoTranscode.Hint_CopyMode}" FontSize="11" Opacity="0.6" TextWrapping="Wrap"
                                                    IsVisible="{Binding IsAudioCopyMode}" AutomationProperties.AutomationId="AudioCopyHint" />
                                     </StackPanel>
@@ -99,7 +108,8 @@
                                 <StackPanel Spacing="12" Margin="0,10,0,0">
                                     <StackPanel Spacing="6">
                                         <TextBlock Text="{lan:I18n VideoTranscode.Label_Hardware}" FontWeight="Bold" FontSize="13" />
-                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding HardwareBackendLabels}" SelectedItem="{Binding SelectedHardwareBackend, Mode=TwoWay}" />
+                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding HardwareBackendOptions}" SelectedIndex="{Binding HardwareBackendIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeHardwareBackend" />
                                         <TextBlock Text="{lan:I18n VideoTranscode.Hint_Hardware}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                                         <TextBlock Text="{lan:I18n VideoTranscode.Hint_HardwareVaapi}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" IsVisible="{Binding IsVaapiBackend}" />
                                     </StackPanel>
@@ -107,7 +117,8 @@
                                         <TextBlock Text="{lan:I18n VideoTranscode.Group_Quality}" FontWeight="Bold" FontSize="13" />
                                         <StackPanel Spacing="6">
                                             <TextBlock Classes="FieldLabel" Text="{lan:I18n VideoTranscode.Label_RateControl}" FontSize="12" Opacity="0.8" />
-                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding RateControlLabels}" SelectedItem="{Binding SelectedRateControl, Mode=TwoWay}" />
+                                            <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding RateControlOptions}" SelectedIndex="{Binding RateControlIndex, Mode=TwoWay}"
+                                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeRateControl" />
                                         </StackPanel>
                                         <StackPanel IsVisible="{Binding IsCrfMode}" Spacing="4">
                                             <Grid ColumnDefinitions="Auto,*,Auto">
@@ -181,7 +192,8 @@
                                 <StackPanel Spacing="10" Margin="0,10,0,0">
                                     <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
                                         <TextBlock Grid.Column="0" Text="{lan:I18n VideoTranscode.Label_Scale}" VerticalAlignment="Center" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_ScaleNone}" />
-                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding ScaleModeLabels}" SelectedItem="{Binding SelectedScaleMode, Mode=TwoWay}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_ScaleNone}" />
+                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding ScaleModeOptions}" SelectedIndex="{Binding ScaleModeIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeScaleMode" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_ScaleNone}" />
                                     </Grid>
                                     <StackPanel IsVisible="{Binding IsScaleActive}" Spacing="6">
                                         <Grid ColumnDefinitions="*,8,*">
@@ -279,19 +291,22 @@
                                     <StackPanel IsVisible="{Binding ShowOrdinaryFps}" Spacing="8" IsEnabled="{Binding !IsBusy}">
                                         <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
                                             <TextBlock Grid.Column="0" Text="{lan:I18n VideoTranscode.Label_Fps}" VerticalAlignment="Center" />
-                                            <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding FpsModeLabels}" SelectedItem="{Binding SelectedFpsMode, Mode=TwoWay}" />
+                                            <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding FpsModeOptions}" SelectedIndex="{Binding FpsModeIndex, Mode=TwoWay}"
+                                                      ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeFpsMode" />
                                         </Grid>
                                         <NumericUpDown IsVisible="{Binding IsFpsActive}" Minimum="1" Maximum="120" Value="{Binding FpsValue}" Increment="0.01" />
                                     </StackPanel>
 
                                     <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
                                         <TextBlock Grid.Column="0" Text="{lan:I18n VideoTranscode.Label_Deinterlace}" VerticalAlignment="Center" />
-                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding DeinterlaceLabels}" SelectedItem="{Binding SelectedDeinterlace, Mode=TwoWay}" />
+                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding DeinterlaceOptions}" SelectedIndex="{Binding DeinterlaceIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeDeinterlace" />
                                     </Grid>
 
                                     <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
                                         <TextBlock Grid.Column="0" Text="{lan:I18n VideoTranscode.Label_Denoise}" VerticalAlignment="Center" />
-                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding DenoiseLabels}" SelectedItem="{Binding SelectedDenoise, Mode=TwoWay}" />
+                                        <ComboBox Grid.Column="2" Width="150" ItemsSource="{Binding DenoiseOptions}" SelectedIndex="{Binding DenoiseIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeDenoise" />
                                     </Grid>
                                 </StackPanel>
                             </TabItem>
@@ -315,7 +330,8 @@
                                     </Grid>
                                     <StackPanel Spacing="6">
                                         <TextBlock Text="{lan:I18n VideoTranscode.Label_GifDither}" />
-                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding GifDitherLabels}" SelectedItem="{Binding SelectedGifDither, Mode=TwoWay}" />
+                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding GifDitherOptions}" SelectedIndex="{Binding GifDitherIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeGifDither" />
                                     </StackPanel>
                                     <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
                                         <TextBlock Grid.Column="0" Text="{lan:I18n VideoTranscode.Label_GifLoop}" VerticalAlignment="Center" />
@@ -323,7 +339,8 @@
                                     </Grid>
                                     <StackPanel Spacing="6">
                                         <TextBlock Text="{lan:I18n VideoTranscode.Label_GifStats}" />
-                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding GifStatsLabels}" SelectedItem="{Binding SelectedGifStats, Mode=TwoWay}" />
+                                        <ComboBox HorizontalAlignment="Stretch" ItemsSource="{Binding GifStatsOptions}" SelectedIndex="{Binding GifStatsIndex, Mode=TwoWay}"
+                                                  ItemTemplate="{StaticResource MediaOptionTemplate}" AutomationProperties.AutomationId="VideoTranscodeGifStats" />
                                     </StackPanel>
                                 </StackPanel>
                             </TabItem>
@@ -333,10 +350,10 @@
                 </Border>
             </ScrollViewer>
 
-            <Grid x:Name="EditorPanel" Grid.Column="2" RowDefinitions="2*,12,*">
-                <Border Grid.Row="0" Classes="ToolCard" Padding="14">
+            <Grid x:Name="EditorPanel" Grid.Column="2" RowDefinitions="3*,10,2*">
+                <Border Grid.Row="0" Classes="ToolCard" Padding="{StaticResource CardPaddingTight}">
                     <Grid RowDefinitions="Auto,*,Auto">
-                        <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,8">
+                        <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,6">
                             <TextBlock Text="{Binding PreviewFileName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                             <TextBlock Grid.Column="1" Text="{Binding PreviewModeText}" FontSize="11" Opacity="0.7" Margin="8,0,0,0" VerticalAlignment="Center" />
                         </Grid>
@@ -344,18 +361,20 @@
                             <Grid>
                                 <Image x:Name="PreviewImage" Source="{Binding PreviewBitmap}" Stretch="Uniform" />
                                 <TextBlock Text="{Binding PreviewStatusText}" IsVisible="{Binding !HasPreview}" Foreground="#BCC4D0" TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" />
-                                <Border Background="#B0000000" CornerRadius="4" Padding="8,3" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="8">
+                                <Border IsVisible="{Binding HasPreview}" Background="#B0000000" CornerRadius="4" Padding="8,3" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="8">
                                     <TextBlock Text="{Binding PreviewPositionText}" Foreground="White" FontFamily="monospace" FontSize="11" />
                                 </Border>
                             </Grid>
                         </Border>
-                        <StackPanel Grid.Row="2" Spacing="6" Margin="0,8,0,0">
+                        <StackPanel Grid.Row="2" IsVisible="{Binding CanEditTrim}" Spacing="3" Margin="0,5,0,0">
                             <Grid ColumnDefinitions="Auto,*,Auto">
-                                <TextBlock Text="{lan:I18n VideoTranscode.Label_Trim}" FontWeight="SemiBold" FontSize="12" />
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                                <TextBlock Text="{lan:I18n VideoTranscode.Label_Trim}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_Trim}"
+                                           FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="12,0" VerticalAlignment="Center">
                                     <TextBlock Text="{lan:I18n VideoTranscode.Label_KeepDuration}" FontSize="11" Opacity="0.7" />
                                     <TextBlock Text="{Binding TrimDurationText}" FontSize="11" />
                                 </StackPanel>
+                                <Button Grid.Column="2" Command="{Binding ResetTrimCommand}" Content="{lan:I18n VideoTranscode.Button_ResetTrim}" Padding="8,3" FontSize="11" />
                             </Grid>
                             <fa:FARangeSlider Minimum="0" Maximum="{Binding TimelineMaximum}" MinimumRange="{Binding MinimumTrimRange}" StepFrequency="0.01" RangeStart="{Binding TrimStartSeconds, Mode=TwoWay}" RangeEnd="{Binding TrimEndSeconds, Mode=TwoWay}" IsEnabled="{Binding CanEditTrim}" ShowValueToolTip="True" ToolTipStringFormat="{}{0:0.00} s" />
                             <Grid ColumnDefinitions="*,12,*">
@@ -368,12 +387,10 @@
                                     <NumericUpDown Minimum="{Binding TrimStartSeconds}" Maximum="{Binding TimelineMaximum}" Value="{Binding TrimEndSeconds, Mode=TwoWay}" Increment="0.01" FormatString="0.000" />
                                 </StackPanel>
                             </Grid>
-                            <Grid ColumnDefinitions="*,Auto">
-                                <TextBlock Text="{lan:I18n VideoTranscode.Hint_Trim}" FontSize="10" Opacity="0.65" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                <Button Grid.Column="1" Command="{Binding ResetTrimCommand}" Content="{lan:I18n VideoTranscode.Button_ResetTrim}" Padding="8,3" FontSize="11" />
-                            </Grid>
-                            <ProgressBar IsVisible="{Binding IsProgressPreview}" Value="{Binding PreviewConversionProgress}" Minimum="0" Maximum="1" Height="4" />
+                            <TextBlock x:Name="TrimHint" Text="{lan:I18n VideoTranscode.Hint_Trim}" FontSize="11" Opacity="0.7" TextWrapping="Wrap" />
                         </StackPanel>
+                        <ProgressBar Grid.Row="2" IsVisible="{Binding IsProgressPreview}" Value="{Binding PreviewConversionProgress}"
+                                     Minimum="0" Maximum="1" Height="4" Margin="0,5,0,0" />
                     </Grid>
                 </Border>
             <Border Grid.Row="2" Classes="ToolCard" Padding="0"
@@ -381,20 +398,20 @@
                     DragDrop.DragEnter="OnDragEnter"
                     DragDrop.DragOver="OnDragOver"
                     DragDrop.Drop="OnDrop">
-                <Grid RowDefinitions="Auto,Auto,*">
-                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="12,8,12,4">
-                        <TextBlock Grid.Column="0" Classes="SectionHeader" Text="{Binding StatusText, FallbackValue='File List'}" VerticalAlignment="Center" />
-                    </Grid>
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="14" Margin="12,0,12,4" HorizontalAlignment="Right">
-                        <CheckBox IsChecked="{Binding IncludeAllInFolderScan, Mode=TwoWay}"
-                                  VerticalAlignment="Center"
-                                  Content="{lan:I18n VideoTranscode.CheckBox_IncludeAllInFolder}" />
-                        <CheckBox IsChecked="{Binding IsConcatMode, Mode=TwoWay}" IsEnabled="{Binding !IsBusy}"
-                                  VerticalAlignment="Center"
-                                  ToolTip.Tip="{lan:I18n VideoTranscode.Hint_ConcatMode}"
+                <Grid RowDefinitions="Auto,*">
+                    <Grid ColumnDefinitions="*,Auto,Auto" Margin="12,6,12,4">
+                        <TextBlock Classes="SectionHeader" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <CheckBox Grid.Column="1" IsEnabled="{Binding !IsBusy}" IsChecked="{Binding IncludeAllInFolderScan, Mode=TwoWay}"
+                                  ToolTip.Tip="{lan:I18n VideoTranscode.CheckBox_IncludeAllInFolder}" FontSize="12"
+                                  Content="{lan:I18n VideoTranscode.CheckBox_AllFilesShort}" />
+                        <CheckBox Grid.Column="2" IsChecked="{Binding IsConcatMode, Mode=TwoWay}" IsEnabled="{Binding !IsBusy}"
+                                  ToolTip.Tip="{lan:I18n VideoTranscode.Hint_ConcatMode}" FontSize="12" Margin="10,0,0,0"
                                   Content="{lan:I18n VideoTranscode.CheckBox_ConcatMode}" />
-                    </StackPanel>
-                    <ListBox Grid.Row="2" ItemsSource="{Binding FileItems}" SelectedItem="{Binding SelectedFileItem, Mode=TwoWay}" BorderThickness="0" Margin="8,0,8,8">
+                    </Grid>
+                    <TextBlock Grid.Row="1" Text="{lan:I18n VideoTranscode.Hint_DropFiles}" IsVisible="{Binding IsQueueEmpty}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.7" TextWrapping="Wrap" />
+                    <ListBox Grid.Row="1" ItemsSource="{Binding FileItems}" SelectedItem="{Binding SelectedFileItem, Mode=TwoWay}"
+                             Background="Transparent" BorderThickness="0" Margin="6,0,6,6" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemsPanel>
                             <ItemsPanelTemplate>
                                 <VirtualizingStackPanel />
@@ -402,30 +419,32 @@
                         </ListBox.ItemsPanel>
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="models:VideoFileItem">
-                                <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="4,2">
-                                    <SelectableTextBlock Grid.Column="0" Text="VID" Margin="0,0,8,0" VerticalAlignment="Center" FontSize="10" Opacity="0.6" />
-                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                        <SelectableTextBlock Text="{Binding FileName}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
-                                        <SelectableTextBlock Text="{Binding ProbeDisplay}" FontSize="11" Opacity="0.7" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
-                                    <!-- 状态/进度文案长度随行变化，置于固定宽度的排序与循环控件左侧，避免这些控件逐行错位 -->
-                                    <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center" Margin="8,0">
-                                        <SelectableTextBlock Text="{Binding StatusDisplay}" FontSize="11" />
-                                        <SelectableTextBlock Text="{Binding ProgressDisplay}" FontSize="11" Opacity="0.8" IsVisible="{Binding HasProgressDisplay}" />
-                                    </StackPanel>
+                                <Grid ColumnDefinitions="*,Auto,Auto,Auto" Margin="2,1">
+                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" VerticalAlignment="Center" Margin="0,0,6,0">
+                                        <SelectableTextBlock Text="{Binding FileName}" ToolTip.Tip="{Binding FilePath}" TextTrimming="CharacterEllipsis" FontWeight="Medium" />
+                                        <SelectableTextBlock Grid.Row="1" Text="{Binding ProbeDisplay}" ToolTip.Tip="{Binding ProbeDisplay}" TextTrimming="CharacterEllipsis" FontSize="11" Opacity="0.75" />
+                                        <SelectableTextBlock Grid.Column="1" Text="{Binding StatusDisplay}" TextTrimming="CharacterEllipsis"
+                                                             VerticalAlignment="Center" FontSize="12" MaxWidth="116" Margin="6,0,0,0" HorizontalAlignment="Right">
+                                            <ToolTip.Tip>
+                                                <TextBlock Text="{Binding StatusDisplay}" TextWrapping="Wrap" MaxWidth="420" />
+                                            </ToolTip.Tip>
+                                        </SelectableTextBlock>
+                                        <SelectableTextBlock Grid.Column="1" Grid.Row="1" Text="{Binding ProgressDisplay}" ToolTip.Tip="{Binding ProgressDisplay}"
+                                                             TextTrimming="CharacterEllipsis" FontSize="11" MaxWidth="142" Margin="6,0,0,0" HorizontalAlignment="Right" Opacity="0.8" />
+                                    </Grid>
                                     <!-- 顺序调整仅拼接模式可见：决定该段在成片中的位置 -->
-                                    <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="4,0,8,0"
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="0,0,4,0"
                                                 IsVisible="{Binding $parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsConcatMode}">
                                         <Button Command="{Binding MoveUpCommand}" IsEnabled="{Binding !$parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsBusy}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n VideoTranscode.Tooltip_MoveUp}" Content="↑" />
                                         <Button Command="{Binding MoveDownCommand}" IsEnabled="{Binding !$parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsBusy}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n VideoTranscode.Tooltip_MoveDown}" Content="↓" />
                                     </StackPanel>
                                     <!-- 循环次数仅拼接模式可见：决定该段在成片中重复几次 -->
-                                    <NumericUpDown Grid.Column="4" Value="{Binding LoopCount, Mode=TwoWay}" Minimum="1" Maximum="99"
+                                    <NumericUpDown Grid.Column="2" Value="{Binding LoopCount, Mode=TwoWay}" Minimum="1" Maximum="99"
                                                    IsVisible="{Binding $parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsConcatMode}"
                                                    IsEnabled="{Binding !$parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsBusy}"
                                                    ToolTip.Tip="{lan:I18n VideoTranscode.Label_LoopCount}"
-                                                   Width="150" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                    <Button Grid.Column="5" Command="{Binding RemoveCommand}" IsEnabled="{Binding !$parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsBusy}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n FileEnc.Tooltip_Remove}" Content="🗑️" />
+                                                   Width="106" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                    <Button Grid.Column="3" Command="{Binding RemoveCommand}" IsEnabled="{Binding !$parent[UserControl].((vm:VideoTranscodeViewModel)DataContext).IsBusy}" Padding="6,2" Background="Transparent" BorderThickness="0" ToolTip.Tip="{lan:I18n FileEnc.Tooltip_Remove}" Content="🗑️" />
                                 </Grid>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
@@ -439,14 +458,14 @@
             <Grid x:Name="FooterGrid" RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,12,Auto">
                 <Grid ColumnDefinitions="Auto,8,*,8,Auto,8,Auto">
                     <TextBlock Text="{lan:I18n VideoTranscode.Label_OutputDir}" VerticalAlignment="Center" FontSize="12" />
-                    <TextBox Grid.Column="2" IsEnabled="{Binding !IsBusy}" Text="{Binding OutputFolder, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" PlaceholderText="{lan:I18n VideoTranscode.Placeholder_OutputDir}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_OutputDirEmpty}" />
+                    <TextBox Grid.Column="2" IsEnabled="{Binding !IsBusy}" Text="{Binding OutputFolder, Mode=TwoWay}" PlaceholderText="{lan:I18n VideoTranscode.Placeholder_OutputDir}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_OutputDirEmpty}" />
                     <Button Grid.Column="4" Command="{Binding PickOutputFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
                     <Button Grid.Column="6" Command="{Binding OpenOutputFolderCommand}" Content="{lan:I18n FileEnc.Button_Open}" />
                 </Grid>
                 <StackPanel x:Name="ActionPanel" Grid.Column="2" Orientation="Horizontal" Spacing="6">
-                    <Button Command="{Binding StartTranscodeCommand}" Classes="Primary" Content="{lan:I18n VideoTranscode.Button_Start}" />
-                    <Button Command="{Binding TogglePauseCommand}" IsVisible="{Binding ShowPauseButton}" Content="{Binding PauseResumeLabel}" />
-                    <Button Command="{Binding StopTranscodeCommand}" IsVisible="{Binding IsBusy}" Content="{lan:I18n Common.Button_Stop}" />
+                    <Button Command="{Binding StartTranscodeCommand}" IsVisible="{Binding !IsBusy}" Classes="Primary" Content="{lan:I18n VideoTranscode.Button_Start}" />
+                    <Button Command="{Binding TogglePauseCommand}" ToolTip.Tip="{lan:I18n VideoTranscode.Hint_PauseQueue}" IsVisible="{Binding ShowPauseButton}" Content="{Binding PauseResumeLabel}" />
+                    <Button Command="{Binding StopTranscodeCommand}" Classes="Primary" IsVisible="{Binding IsBusy}" Content="{lan:I18n Common.Button_Stop}" />
                 </StackPanel>
                 <Grid x:Name="FooterProgress" Grid.Row="1" Grid.ColumnSpan="3" RowDefinitions="Auto,Auto" ColumnDefinitions="*,12,Auto" IsVisible="{Binding IsBusy}" Margin="0,8,0,0">
                     <ProgressBar Value="{Binding ConversionProgress}" Minimum="0" Maximum="1" Height="5" VerticalAlignment="Center" />

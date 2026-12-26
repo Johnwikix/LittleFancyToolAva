@@ -8,30 +8,33 @@
              mc:Ignorable="d"
              x:Class="FancyToolAva.Views.Base64View"
              x:DataType="vm:Base64ViewModel">
-    <Grid RowDefinitions="Auto,*,Auto" Margin="{StaticResource PageMargin}">
-        <controls:ToolPageHeader Grid.Row="0" Title="{lan:I18n Base64.Title}" Subtitle="{lan:I18n Base64.Subtitle}" />
-        <Grid Grid.Row="1" ColumnDefinitions="*,16,*" Margin="0,16,0,0">
-            <Border Grid.Column="0" Classes="ToolCard" Padding="0">
-                <Grid RowDefinitions="Auto,*">
-                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="16,12,16,8">
-                        <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n Base64.Group_Input}" />
-                        <Button Grid.Column="1" Classes="Primary" Command="{Binding EncodeCommand}" Content="{lan:I18n Base64.Button_Encode}" />                        
+    <Grid RowDefinitions="Auto,*" Margin="{StaticResource PageMargin}">
+        <controls:ToolPageHeader Title="{lan:I18n Base64.Title}" Subtitle="{lan:I18n Base64.Subtitle}" />
+        <ProgressBar Height="3" VerticalAlignment="Bottom" IsIndeterminate="{Binding IsBusy}" IsVisible="{Binding IsBusy}" />
+        <Grid Grid.Row="1" RowDefinitions="*" IsEnabled="{Binding !IsBusy}" Margin="0,16,0,0">
+            <Grid Grid.Row="0" ColumnDefinitions="*,16,*">
+                <Border Classes="ToolCard" Padding="0">
+                    <Grid RowDefinitions="Auto,*">
+                        <Grid ColumnDefinitions="*,Auto" Margin="16,12,16,8">
+                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Base64.Group_Input}" />
+                            <Button Grid.Column="1" Classes="Primary" Command="{Binding EncodeCommand}"
+                                    Content="{lan:I18n Base64.Button_Encode}" />
+                        </Grid>
+                        <controls:TextToolEditor Grid.Row="1" Margin="16,0,16,12" DataContext="{Binding Input}" />
                     </Grid>
-                    <TextBox Grid.Row="1" Margin="16,0,16,12" AcceptsReturn="True" TextWrapping="Wrap"
-                             Text="{Binding InputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                </Grid>
-            </Border>
-            <Border Grid.Column="2" Classes="ToolCard" Padding="0">
-                <Grid RowDefinitions="Auto,*">
-                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,8">
-                        <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n Base64.Group_Output}" />
-                        <Button Grid.Column="1" Classes="Danger" Command="{Binding DecodeCommand}" Content="{lan:I18n Base64.Button_Decode}" />
+                </Border>
+                <Border Grid.Column="2" Classes="ToolCard" Padding="0">
+                    <Grid RowDefinitions="Auto,*">
+                        <Grid ColumnDefinitions="*,Auto" Margin="16,12,16,8">
+                            <TextBlock Classes="SectionHeader" Text="{lan:I18n Base64.Group_Output}" />
+                            <Button Grid.Column="1" Command="{Binding DecodeCommand}"
+                                    Content="{lan:I18n Base64.Button_Decode}" />
+                        </Grid>
+                        <controls:TextToolEditor Grid.Row="1" Margin="16,0,16,12" DataContext="{Binding Output}"
+                                                 FontFamily="{StaticResource MonoFontFamily}" />
                     </Grid>
-                    <TextBox Grid.Row="1" Margin="16,0,16,12" AcceptsReturn="True" TextWrapping="Wrap"
-                             FontFamily="{StaticResource MonoFontFamily}"
-                             Text="{Binding OutputText, Mode=TwoWay}" />
-                </Grid>
-            </Border>
+                </Border>
+            </Grid>
         </Grid>
     </Grid>
 </UserControl>

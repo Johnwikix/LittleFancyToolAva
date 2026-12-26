@@ -1,6 +1,6 @@
 using System.Reflection;
 using System.Text;
-using FancyToolAva.Cli;
+using System.Text.Json;
 using FancyToolAva.Cli.Commands;
 using FancyToolAva.Services;
 using Serilog;
@@ -9,197 +9,154 @@ namespace FancyToolAva.Cli;
 
 public static class Program
 {
-    public static async Task<int> Main(string[] args)
+    public static Task<int> Main(string[] args) => RunAsync(args, CancellationToken.None);
+
+    public static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
     {
-        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        try { Console.OutputEncoding = Encoding.UTF8; } catch (IOException) { }
         CliContext.ResolveLanguage(args, out bool zh);
-        LocalizationRegistry.Provider = new JsonLocalizationProvider(
-            new System.Globalization.CultureInfo(zh ? "zh-CN" : "en-US"));
-        InitializeLogging();
+        // 解析失败时也遵循用户请求的错误输出格式。
+        bool json = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase) ||
+            a.StartsWith("--json=", StringComparison.OrdinalIgnoreCase) && CliArgs.IsTrue(a[7..]));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        string? command = null;
         try
         {
-            return await RunAsync(args, zh).ConfigureAwait(false);
-        }
-        finally
-        {
-            await Log.CloseAndFlushAsync().ConfigureAwait(false);
-        }
-    }
-
-    private static async Task<int> RunAsync(string[] args, bool zh)
-    {
-        if (args.Length == 0)
-        {
-            Console.Out.Write(CommandCatalog.RenderRootHelp(zh));
-            return 0;
-        }
-
-        if (args.Any(a => a is "--version" or "-v" or "-version"))
-        {
-            string version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
-                             ?? typeof(Program).Assembly.GetName().Version?.ToString() ?? "1.1.0";
-            Console.Out.WriteLine($"{CommandCatalog.ToolName} {version}");
-            return 0;
-        }
-
-        (string? path, bool helpRequested, bool groupOnly) = LocateCommand(args, zh);
-        bool explicitHelp = args.Any(a => a is "-h" or "--help" or "-help");
-
-        if (path is null && !groupOnly)
-        {
-            Console.Out.Write(CommandCatalog.RenderRootHelp(zh));
-            return 0;
-        }
-
-        if (helpRequested || explicitHelp)
-        {
-            Console.Out.Write(groupOnly
-                ? CommandCatalog.RenderRootHelp(zh, path)
-                : CommandCatalog.RenderCommandHelp(path!, zh));
-            return 0;
-        }
-
-        CliCommandSpec? spec = CommandCatalog.Find(path!);
-        if (spec is null)
-        {
-            Console.Error.WriteLine(zh ? $"未知命令：{path}" : $"Unknown command: {path}");
-            Console.Error.Write(CommandCatalog.RenderRootHelp(zh));
-            return 2;
-        }
-
-        IReadOnlyList<string> commandTokens = args.Where(a => a is not ("-h" or "--help" or "-help")).ToList();
-        CliArgs parsed = CliArgs.Parse(RemoveCommandPath(commandTokens, path!), [.. spec.Options, .. CommandCatalog.GlobalOptions]);
-        if (parsed.UnknownOptions.Count > 0)
-        {
-            Console.Error.WriteLine((zh ? "未知选项: " : "Unknown option(s): ") + string.Join(", ", parsed.UnknownOptions));
-            Console.Error.Write(CommandCatalog.RenderCommandHelp(path!, zh));
-            return 2;
-        }
-
-        bool json = parsed.Has("--json");
-        bool quiet = parsed.Has("--quiet");
-        using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
-        {
-            if (!cts.IsCancellationRequested)
+            var (group, spec, help, tokens) = LocateCommand(args, zh);
+            command = spec?.Path;
+            CliArgs parsed = CliArgs.Parse(tokens, spec is null
+                ? CommandCatalog.GlobalOptions
+                : spec.Options.Concat(CommandCatalog.GlobalOptions), zh);
+            json = parsed.GetBool("--json");
+            if (parsed.GetBool("--version"))
             {
-                e.Cancel = true;
-                cts.Cancel();
-                Console.Error.WriteLine(zh ? "正在取消…" : "Cancelling…");
+                string version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+                                 ?? typeof(Program).Assembly.GetName().Version?.ToString() ?? "1.1.0";
+                Console.Out.WriteLine($"{CommandCatalog.ToolName} {version}");
+                return 0;
             }
-            else
+            if (spec is null || help || parsed.GetBool("--help"))
             {
-                e.Cancel = false;
+                Console.Out.Write(spec is null
+                    ? CommandCatalog.RenderRootHelp(zh, group)
+                    : CommandCatalog.RenderCommandHelp(spec.Path, zh));
+                return 0;
             }
-        };
 
-        if (path is not "skill install" and not "skill print" and not "skill uninstall")
-        {
-            if (!await CliLicenseGate.EnsureAsync(zh).ConfigureAwait(false)) return 3;
-        }
+            Console.CancelKeyPress += OnCancel;
+            if (spec.Group != "skill" && !await CliLicenseGate.EnsureAsync(zh).ConfigureAwait(false))
+                return 3;
+            cts.Token.ThrowIfCancellationRequested();
+            LocalizationRegistry.Provider = new CliLocalizationProvider(zh);
+            InitializeLogging();
 
-        using var context = new CliContext
-        {
-            Args = parsed,
-            Json = json,
-            Quiet = quiet,
-            Zh = zh,
-            CancellationToken = cts.Token,
-        };
-
-        try
-        {
-            if (!CliHandlers.Map.TryGetValue(path!, out Func<CliContext, Task<int>>? handler))
+            using var context = new CliContext
             {
-                context.Error(zh ? $"命令尚未实现：{path}" : $"Command is not implemented: {path}");
-                return 1;
-            }
-            return await handler(context).ConfigureAwait(false);
+                Args = parsed,
+                Json = json,
+                Quiet = parsed.GetBool("--quiet"),
+                Zh = zh,
+                CancellationToken = cts.Token,
+            };
+            return await CliHandlers.Map[spec.Path](context).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            context.Info(zh ? "已取消。" : "Cancelled.");
+            Console.Error.WriteLine(zh ? "已取消。" : "Cancelled.");
             return 130;
         }
         catch (CliUsageException ex)
         {
-            if (json) context.WriteJson(new { error = ex.Message });
-            else context.Error(ex.Message);
+            WriteError(ex.Message);
             return 2;
         }
         catch (FileNotFoundException ex)
         {
-            string message = (zh ? "找不到文件: " : "File not found: ") + ex.FileName;
-            if (json) context.WriteJson(new { error = message });
-            else context.Error(message);
+            WriteError((zh ? "找不到文件: " : "File not found: ") + (ex.FileName ?? ex.Message));
             return 1;
         }
         catch (Exception ex)
         {
-            if (json) context.WriteJson(new { error = ex.Message });
-            else context.Error(ex.Message);
-            Log.Error(ex, "CLI command failed: {Command}", path);
+            WriteError(ex.Message);
+            Log.Error(ex, "CLI command failed: {Command}", command);
             return 1;
         }
+        finally
+        {
+            Console.CancelKeyPress -= OnCancel;
+            await Log.CloseAndFlushAsync().ConfigureAwait(false);
+        }
+
+        void WriteError(string message)
+        {
+            if (json) Console.Out.WriteLine(JsonSerializer.Serialize(new { error = message }, CliContext.JsonLineOptions));
+            else Console.Error.WriteLine((zh ? "错误: " : "Error: ") + message);
+        }
+
+        void OnCancel(object? sender, ConsoleCancelEventArgs e)
+        {
+            if (cts.IsCancellationRequested) return;
+            e.Cancel = true;
+            Console.Error.WriteLine(zh ? "正在取消…" : "Cancelling…");
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (AggregateException ex) { Log.Warning(ex, "CLI cancellation handler failed"); }
+        }
     }
 
-    /// <summary>找到命令路径；支持全局选项出现在命令前，帮助伪命令 help [group] [command]。</summary>
-    private static (string? Path, bool HelpRequested, bool GroupOnly) LocateCommand(string[] args, bool zh)
+    /// <summary>只移除实际命令位置，保留全部选项。全局选项可位于命令之前或命令组之后。</summary>
+    private static (string? Group, CliCommandSpec? Spec, bool Help, List<string> Tokens) LocateCommand(string[] args, bool zh)
     {
-        int index = 0;
-        while (index < args.Length)
+        string? group = null;
+        CliCommandSpec? spec = null;
+        bool help = false;
+        var tokens = new List<string>(args.Length);
+        for (int i = 0; i < args.Length; i++)
         {
-            string token = args[index];
-            if (token is "-lang" or "--lang")
+            string token = args[i];
+            if (spec is not null)
             {
-                index += 2;
+                tokens.Add(token);
                 continue;
             }
-            if (token.StartsWith('-') && token != "-") { index++; continue; }
-            break;
-        }
 
-        if (index >= args.Length) return (null, false, false);
-        string first = args[index];
-
-        if (string.Equals(first, "help", StringComparison.OrdinalIgnoreCase))
-        {
-            var parts = new List<string>();
-            for (int i = index + 1; i < args.Length && parts.Count < 2; i++)
+            if (token.StartsWith('-'))
             {
-                if (args[i].StartsWith('-')) continue;
-                parts.Add(args[i]);
+                tokens.Add(token);
+                if ((token.Equals("--lang", StringComparison.OrdinalIgnoreCase) ||
+                     token.Equals("-lang", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+                    tokens.Add(args[++i]);
+                continue;
             }
-            if (parts.Count == 0) return (null, true, false);
-            string joined = string.Join(' ', parts);
-            if (CommandCatalog.Find(joined) is not null) return (joined, true, false);
-            if (CommandCatalog.IsGroup(parts[0])) return (parts[0], true, parts.Count == 1);
-            return (joined, true, false);
+
+            if (group is null)
+            {
+                if (!help && token.Equals("help", StringComparison.OrdinalIgnoreCase))
+                {
+                    help = true;
+                    continue;
+                }
+                if (!CommandCatalog.IsGroup(token))
+                    throw new CliUsageException(zh ? $"未知命令组 {token}。" : $"Unknown command group {token}.");
+                group = token;
+            }
+            else
+            {
+                string path = group + " " + token;
+                spec = CommandCatalog.Find(path) ??
+                    throw new CliUsageException(zh ? $"未知命令 {path}。" : $"Unknown command {path}.");
+            }
         }
-
-        if (!CommandCatalog.IsGroup(first))
-            return (first, false, false);
-
-        if (index + 1 < args.Length && !args[index + 1].StartsWith('-'))
-            return (first + " " + args[index + 1], false, false);
-        return (first, false, true);
+        return (group, spec, help, tokens);
     }
 
-    private static string[] RemoveCommandPath(IReadOnlyList<string> tokens, string path)
+    // 散列、Base64 等常用无界面命令不需要读取和展开整份 GUI 语言包。
+    private sealed class CliLocalizationProvider(bool zh) : ILocalizationProvider
     {
-        string[] parts = path.Split(' ');
-        var result = new List<string>(tokens.Count);
-        int matched = 0;
-        foreach (string token in tokens)
-        {
-            if (matched < parts.Length && string.Equals(token, parts[matched], StringComparison.OrdinalIgnoreCase))
-            {
-                matched++;
-                continue;
-            }
-            result.Add(token);
-        }
-        return [.. result];
+        private readonly Lazy<JsonLocalizationProvider> _provider =
+            new(() => new JsonLocalizationProvider(System.Globalization.CultureInfo.GetCultureInfo(zh ? "zh-CN" : "en-US")));
+
+        public string? GetString(string key) => _provider.Value.GetString(key);
     }
 
     private static void InitializeLogging()

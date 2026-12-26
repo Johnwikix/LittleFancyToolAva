@@ -13,30 +13,32 @@
                 Background="{DynamicResource SubtleFillColorTertiaryBrush}"
                 CornerRadius="4"
                 Padding="12,6">
-            <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto">
-                <TextBlock Grid.Column="0" FontSize="12" VerticalAlignment="Center">
+            <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,*">
+                <TextBlock Grid.Column="0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center">
                     <Run Text="{lan:I18n TerminalStatus.Label_RX}" FontWeight="SemiBold" />
                     <Run Text="{Binding #Root.RxCount}" />
                 </TextBlock>
-                <TextBlock Grid.Column="1" Margin="16,0,0,0" FontSize="12" VerticalAlignment="Center">
+                <TextBlock Grid.Column="1" Margin="16,0,0,0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center">
                     <Run Text="{lan:I18n TerminalStatus.Label_TX}" FontWeight="SemiBold" />
                     <Run Text="{Binding #Root.TxCount}" />
                 </TextBlock>
-                <TextBlock Grid.Column="2" Margin="16,0,0,0" FontSize="12" VerticalAlignment="Center"
+                <TextBlock Grid.Column="2" Margin="16,0,0,0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center"
                            IsVisible="False">
                     <Run Text="{lan:I18n TerminalStatus.Label_Error}" FontWeight="SemiBold" />
                     <Run Text="{Binding #Root.ErrorCount}" />
                 </TextBlock>
-                <TextBlock Grid.Column="3" Margin="16,0,0,0" FontSize="12" VerticalAlignment="Center">
+                <TextBlock Grid.Column="3" Margin="16,0,0,0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center">
                     <Run Text="{lan:I18n TerminalStatus.Label_Elapsed}" FontWeight="SemiBold" />
                     <Run Text="{Binding #Root.ElapsedText}" />
                 </TextBlock>
-                <TextBlock Grid.Column="4" Margin="16,0,0,0" FontSize="12" VerticalAlignment="Center"
+                <TextBlock Grid.Column="4" Margin="16,0,0,0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center"
                            HorizontalAlignment="Right"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding #Root.MiddleDetail}"
                            Text="{Binding #Root.MiddleDetail}" />
-                <TextBlock Grid.Column="5" Margin="16,0,0,0" FontSize="12" VerticalAlignment="Center"
+                <TextBlock Grid.Column="5" Margin="16,0,0,0" FontSize="{StaticResource CaptionFontSize}" VerticalAlignment="Center"
                            HorizontalAlignment="Right"
+                           TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding #Root.RightDetail}"
                            Text="{Binding #Root.RightDetail}" />
             </Grid>
         </Border>

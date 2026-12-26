@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using FancyToolAva.Models;
 using FancyToolAva.Services;
 using FancyToolAva.Utils;
@@ -14,7 +15,7 @@ namespace BatchSmokeTest;
 /// （音频 mp3/flac 批量、视频 h264 批量、同名冲突去重、并行取消、.tmp 清理）。
 /// 输入自生成（正弦 WAV 直写、AVI 直写复用 FfmpegSmokeTest 的写法），不依赖外部工具。
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private static int _runs;
     private static int _failures;
@@ -22,10 +23,9 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        string workDir = args.Length > 0
-            ? args[0]
-            : Path.Combine(Path.GetTempPath(), "fancytool-batch-smoke");
-        if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
+        // 调用方提供的是工作区父目录。每轮只写自己的子目录，不能递归删除用户传入的路径。
+        string root = args.Length > 0 ? args[0] : Path.GetTempPath();
+        string workDir = Path.Combine(root, $"fancytool-batch-smoke-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workDir);
         Console.WriteLine($"work dir: {workDir}");
 
@@ -39,6 +39,8 @@ internal static class Program
         var video = new VideoTranscodeService(NullLogger<VideoTranscodeService>.Instance);
         VideoParallelMirror(video, workDir);
 
+        // 使用与桌面应用相同的 UI 调度器，让绑定状态、晚到进度和完成通知实际执行。
+        SynchronizationContext.SetSynchronizationContext(new AvaloniaSynchronizationContext());
         VmAudioScanStress(audio, workDir);
         VmAudioConvertMirror(audio, workDir);
         VmVideoScanConvert(video, workDir);
@@ -46,6 +48,7 @@ internal static class Program
         VmAudioPauseResume(audio, workDir);
         VmAudioStop(audio, workDir);
         VmAudioFailureLog(workDir);
+        VmMediaLifecycle(audio, video, workDir);
         VmUpsamplingSelection(workDir);
 
         Console.WriteLine($"----\nruns={_runs} failures={_failures}");
@@ -106,10 +109,10 @@ internal static class Program
 
         Run("plan-batch-dedupe", () =>
         {
-            var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            string p1 = OutputPathPlanner.PlanUniquePath(outDir, "x", ".mp3", false, taken);
-            string p2 = OutputPathPlanner.PlanUniquePath(outDir, "x", ".mp3", false, taken);
-            string p3 = OutputPathPlanner.PlanUniquePath(outDir, "X", ".mp3", false, taken); // 大小写不敏感
+            var planner = new OutputPathPlanner();
+            string p1 = planner.PlanUniquePath(outDir, "x", ".mp3", false);
+            string p2 = planner.PlanUniquePath(outDir, "x", ".mp3", false);
+            string p3 = planner.PlanUniquePath(outDir, "X", ".mp3", false); // 大小写不敏感
             Check(Path.GetFileName(p1) == "x.mp3", p1);
             Check(Path.GetFileName(p2) == "x_1.mp3", p2);
             Check(string.Equals(Path.GetFileName(p3), "x_2.mp3", StringComparison.OrdinalIgnoreCase), p3);
@@ -120,16 +123,16 @@ internal static class Program
             string dir = Path.Combine(root, "out2");
             Directory.CreateDirectory(dir);
             File.WriteAllText(Path.Combine(dir, "y.mp3"), "existing");
-            var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            string p = OutputPathPlanner.PlanUniquePath(dir, "y", ".mp3", false, taken);
+            var planner = new OutputPathPlanner();
+            string p = planner.PlanUniquePath(dir, "y", ".mp3", false);
             Check(Path.GetFileName(p) == "y_1.mp3", p);
         });
 
         Run("plan-add-suffix", () =>
         {
-            var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var planner = new OutputPathPlanner();
             string dir = Path.Combine(root, "out3");
-            string p = OutputPathPlanner.PlanUniquePath(dir, "z", ".mp3", true, taken);
+            string p = planner.PlanUniquePath(dir, "z", ".mp3", true);
             Check(Path.GetFileName(p) == "z_output.mp3", p);
         });
     }
@@ -179,7 +182,7 @@ internal static class Program
                 var p = svc.ProbeAsync(f).GetAwaiter().GetResult() ?? throw new InvalidOperationException("probe null: " + f);
                 Check(p.Codec == "mp3", $"{f}: codec {p.Codec}");
             }
-            Check(Directory.GetFiles(outDir, "*.tmp", SearchOption.AllDirectories).Length == 0, "tmp leftover");
+            Check(Directory.GetFiles(outDir, "*.tmp*", SearchOption.AllDirectories).Length == 0, "tmp leftover");
         });
 
         Run("audio-parallel-flac-metadata", () =>
@@ -285,7 +288,7 @@ internal static class Program
                 var p = svc.ProbeAsync(e.OutputPath).GetAwaiter().GetResult();
                 Check(p != null, "partial output not playable: " + e.OutputPath);
             }
-            Check(Directory.GetFiles(outDir, "*.tmp", SearchOption.AllDirectories).Length == 0, "tmp leftover after cancel");
+            Check(Directory.GetFiles(outDir, "*.tmp*", SearchOption.AllDirectories).Length == 0, "tmp leftover after cancel");
         });
     }
 
@@ -307,13 +310,13 @@ internal static class Program
                 WriteTestAvi(v, width: 160, height: 120, fps: 10, seconds: 1);
 
             string outDir = Path.Combine(workDir, "vmirror-out");
-            var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var planner = new OutputPathPlanner();
             var plan = new List<(string File, string OutputPath)>();
             foreach ((string file, string? rf) in new[] { (v0, (string?)root), (v1, root), (v2, root) })
             {
                 string dir = OutputPathPlanner.ResolveOutputDir(outDir, file, rf);
-                plan.Add((file, OutputPathPlanner.PlanUniquePath(dir,
-                    Path.GetFileNameWithoutExtension(file), ".mp4", addSuffix: false, taken)));
+                plan.Add((file, planner.PlanUniquePath(dir,
+                    Path.GetFileNameWithoutExtension(file), ".mp4", addSuffix: false)));
             }
 
             var opt = new VideoTranscodeOptions
@@ -391,8 +394,8 @@ internal static class Program
             string outDir = Path.Combine(workDir, "vm-amirror-out");
             Directory.CreateDirectory(outDir); // 应用中目录由对话框选定必然存在，测试先建好
             vm.OutputFolder = outDir;
-            vm.StartConvertCommand.NotifyCanExecuteChanged(); // 无头环境没有跑动的 Dispatcher，手动刷新
-            vm.StartConvertCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            vm.StartConvertCommand.NotifyCanExecuteChanged();
+            Pump(vm.StartConvertCommand.ExecuteAsync(null));
 
             Check(!vm.IsBusy, "IsBusy stuck after convert");
             for (int i = 0; i < 12; i++)
@@ -402,7 +405,7 @@ internal static class Program
             }
             Check(File.Exists(Path.Combine(outDir, "loose.mp3")), "loose.mp3 should be flat at output root");
             Check(Directory.GetFiles(outDir, "*.mp3", SearchOption.AllDirectories).Length == 25, "output total");
-            Check(Directory.GetFiles(outDir, "*.tmp", SearchOption.AllDirectories).Length == 0, "tmp leftover");
+            Check(Directory.GetFiles(outDir, "*.tmp*", SearchOption.AllDirectories).Length == 0, "tmp leftover");
             vm.Dispose();
         });
     }
@@ -427,8 +430,8 @@ internal static class Program
             string outDir = Path.Combine(workDir, "vm-video-out");
             Directory.CreateDirectory(outDir); // 应用中目录由对话框选定必然存在，测试先建好
             vm.OutputFolder = outDir;
-            vm.StartTranscodeCommand.NotifyCanExecuteChanged(); // 无头环境没有跑动的 Dispatcher，手动刷新
-            vm.StartTranscodeCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            vm.StartTranscodeCommand.NotifyCanExecuteChanged();
+            Pump(vm.StartTranscodeCommand.ExecuteAsync(null));
 
             Check(!vm.IsBusy, "IsBusy stuck after transcode");
             Check(File.Exists(Path.Combine(outDir, "w0.mp4")), "w0.mp4");
@@ -477,21 +480,23 @@ internal static class Program
             vm.StartConvertCommand.NotifyCanExecuteChanged();
 
             var run = vm.StartConvertCommand.ExecuteAsync(null);
-            int Count() => Directory.GetFiles(outDir, "*.mp3").Length;
+            int Count() => Directory.EnumerateFiles(outDir, "*.mp3")
+                .Count(file => !Path.GetFileName(file).StartsWith(".ft-", StringComparison.Ordinal));
             WaitFor(() => Count() >= 2, 60_000, "no early outputs");
             Check(Count() < 24, "batch finished before pause could engage");
 
             vm.TogglePauseCommand.Execute(null); // 暂停
             Check(vm.IsPaused, "IsPaused should be true");
-            Thread.Sleep(900);                   // 等进行中的任务收尾
+            WaitFor(() => vm.FileItems.All(x => x.Status != FileStatus.Converting),
+                60_000, "active outputs did not finish while paused");
             int c1 = Count();
-            Thread.Sleep(600);
+            Pump(Task.Delay(600));
             int c2 = Count();
             Check(c1 == c2, $"outputs grew while paused: {c1} -> {c2}");
 
             vm.TogglePauseCommand.Execute(null); // 继续
             Check(!vm.IsPaused, "IsPaused should be false");
-            run.GetAwaiter().GetResult();
+            Pump(run);
             Check(!vm.IsBusy, "IsBusy stuck");
             Check(Count() == 24, $"expected 24 outputs, got {Count()}");
             vm.Dispose();
@@ -515,16 +520,20 @@ internal static class Program
             vm.StartConvertCommand.NotifyCanExecuteChanged();
 
             var run = vm.StartConvertCommand.ExecuteAsync(null);
-            int Count() => Directory.GetFiles(outDir, "*.mp3").Length;
+            int Count() => Directory.EnumerateFiles(outDir, "*.mp3")
+                .Count(file => !Path.GetFileName(file).StartsWith(".ft-", StringComparison.Ordinal));
             WaitFor(() => Count() >= 1, 120_000, "no output before stop");
             Check(Count() < 12, "batch finished before stop could engage");
 
             vm.StopConvertCommand.Execute(null); // 终止
-            run.GetAwaiter().GetResult();
+            Pump(run);
             Check(!vm.IsBusy, "IsBusy stuck after stop");
             int final = Count();
+            Check(vm.CompletedCount == final && vm.FailedCount == 0, "cancelled files counted as completed");
+            Check(vm.FileItems.Count(item => item.Status == FileStatus.Pending && item.Progress == 0) == 12 - final,
+                "cancelled outputs are not pending");
             Check(final is >= 1 and < 12, $"stop mid-batch output count out of range: {final}");
-            Check(Directory.GetFiles(outDir, "*.tmp", SearchOption.AllDirectories).Length == 0, "tmp leftover after stop");
+            Check(Directory.GetFiles(outDir, "*.tmp*", SearchOption.AllDirectories).Length == 0, "tmp leftover after stop");
             // 已完成的输出必须可播
             foreach (string f in Directory.GetFiles(outDir, "*.mp3"))
             {
@@ -587,7 +596,7 @@ internal static class Program
             vm.OutputFolder=Path.Combine(workDir,"vm-upsampling-out");
             Directory.CreateDirectory(vm.OutputFolder);
             vm.StartConvertCommand.NotifyCanExecuteChanged();
-            vm.StartConvertCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            Pump(vm.StartConvertCommand.ExecuteAsync(null));
             string output=Directory.GetFiles(vm.OutputFolder,"*.wav").Single();
             var info=service.ProbeAsync(output).GetAwaiter().GetResult();
             Check(info?.SampleRate==176400,"VM did not pass 4x target to conversion");
@@ -617,7 +626,7 @@ internal static class Program
             Directory.CreateDirectory(outDir);
             vm.OutputFolder = outDir;
             vm.StartConvertCommand.NotifyCanExecuteChanged();
-            vm.StartConvertCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            Pump(vm.StartConvertCommand.ExecuteAsync(null));
 
             int mp3 = Directory.GetFiles(outDir, "*.mp3").Length;
             Check(mp3 == 3, $"valid outputs: want 3 got {mp3}");
@@ -631,6 +640,13 @@ internal static class Program
         });
     }
 
+    private static void Pump(Task task)
+    {
+        WaitFor(() => task.IsCompleted, 120_000, "task completion");
+        task.GetAwaiter().GetResult();
+        Dispatcher.UIThread.RunJobs();
+    }
+
     private static void WaitFor(Func<bool> condition, int timeoutMs, string what)
     {
         var sw = Stopwatch.StartNew();
@@ -638,7 +654,8 @@ internal static class Program
         {
             if (sw.ElapsedMilliseconds > timeoutMs)
                 throw new InvalidOperationException($"timeout waiting for: {what}");
-            Thread.Sleep(50);
+            Dispatcher.UIThread.RunJobs();
+            Thread.Sleep(2);
         }
     }
 
@@ -648,15 +665,15 @@ internal static class Program
     private static List<(string File, string OutputPath)> BuildAudioPlan(
         string outputFolder, List<(string File, string? Root)> items, string ext, bool suffixWhenSameDir)
     {
-        var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var planner = new OutputPathPlanner();
         var plan = new List<(string File, string OutputPath)>(items.Count);
         foreach ((string file, string? root) in items)
         {
             string sourceDir = Path.GetDirectoryName(file)!;
             string outputDir = OutputPathPlanner.ResolveOutputDir(outputFolder, file, root);
             bool sameDir = string.Equals(Path.GetFullPath(outputDir), Path.GetFullPath(sourceDir), StringComparison.OrdinalIgnoreCase);
-            plan.Add((file, OutputPathPlanner.PlanUniquePath(outputDir,
-                Path.GetFileNameWithoutExtension(file), ext, suffixWhenSameDir && sameDir, taken)));
+            plan.Add((file, planner.PlanUniquePath(outputDir,
+                Path.GetFileNameWithoutExtension(file), ext, suffixWhenSameDir && sameDir)));
         }
         return plan;
     }
@@ -886,25 +903,35 @@ internal static class Program
         }
     }
 
-    private sealed class FakeFfmpeg : IFfmpegService
+    private sealed class FakeFfmpeg(bool available = true) : IFfmpegService
     {
-        public bool IsAvailable => true;
+        public bool IsAvailable { get; private set; } = available;
+        public void SetReady()
+        {
+            IsAvailable = true;
+            AvailabilityChanged?.Invoke(this, true);
+        }
         public string? LastError => null;
         public IReadOnlyList<string> AvailableVideoEncoders => ["libx264"];
         public IReadOnlyList<string> AvailableAudioEncoders => ["mp3", "aac"];
         public string? VersionInfo => "fake";
-        public Task<bool> ValidateAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> ValidateAsync(CancellationToken ct = default) => Task.FromResult(IsAvailable);
         public bool ValidateEncoder(string encoderName) => true;
-        public event EventHandler<bool>? AvailabilityChanged { add { } remove { } }
+        public event EventHandler<bool>? AvailabilityChanged;
         public void Dispose() { }
     }
 
     private sealed class FakeNotifs : INotificationService
     {
-        public void ShowError(string message) { }
-        public void ShowSuccess(string message) { }
-        public void ShowInfo(string message) { }
-        public void ShowWarn(string message) { }
+        public int ErrorCount { get; private set; }
+        public int SuccessCount { get; private set; }
+        public int InfoCount { get; private set; }
+        public int WarningCount { get; private set; }
+
+        public void ShowError(string message) => ErrorCount++;
+        public void ShowSuccess(string message) => SuccessCount++;
+        public void ShowInfo(string message) => InfoCount++;
+        public void ShowWarn(string message) => WarningCount++;
     }
 
     private sealed class FakeDialogs : IFileDialogService
@@ -931,15 +958,16 @@ internal static class Program
     {
         public Task<string?> ImageToBase64Async(string imagePath, CancellationToken ct = default) => Task.FromResult<string?>(null);
         public Task<byte[]?> Base64ToPreviewPngAsync(string base64, CancellationToken ct = default) => Task.FromResult<byte[]?>(null);
+        public Task<byte[]> Base64ToPngAsync(string base64, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<string?> ConvertImageFormatAsync(string inputPath, string outputPath, string format,
             CancellationToken ct = default, int? maxDimension = null, string? filterType = null,
             IProgress<double>? progress = null, int? scalePercent = null,
             SuperResolutionModel? superResolutionModel = null, int superResolutionScale = 4,
-            ISuperResolutionService? superResolutionService = null) => Task.FromResult<string?>(null);
+            ISuperResolutionService? superResolutionService = null, bool overwrite = true) => Task.FromResult<string?>(null);
         public Task<byte[]?> LoadPreviewPngAsync(string imagePath, CancellationToken ct = default) => Task.FromResult<byte[]?>(null);
         public Task<byte[]> ImageToBytesAsync(string imagePath, CancellationToken ct = default) => Task.FromResult(Array.Empty<byte>());
         public Task<byte[]> CreateIcoBytesAsync(string imagePath, int size, CancellationToken ct = default) => Task.FromResult(Array.Empty<byte>());
-        public Task<bool> SaveAsIcoAsync(string imagePath, string outputPath, int size, CancellationToken ct = default) => Task.FromResult(false);
+        public Task<bool> SaveAsIcoAsync(string imagePath, string outputPath, int size, CancellationToken ct = default, bool overwrite = true) => Task.FromResult(false);
     }
 
     private sealed class FakeSuperResolution : ISuperResolutionService
@@ -954,6 +982,7 @@ internal static class Program
         public void ReleaseSessions() { }
         public Task InstallAccelerationAsync(CancellationToken ct = default) => Task.CompletedTask;
         public Task WarmupTask => Task.CompletedTask;
+        public Task PrepareModelAsync(SuperResolutionModel model, CancellationToken ct) => Task.CompletedTask;
         public bool IsDownloading => false;
         public string? LastDownloadError => null;
         public event Action<ModelDownloadProgress>? DownloadProgressChanged { add { } remove { } }

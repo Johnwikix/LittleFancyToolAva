@@ -1,32 +1,32 @@
 using System.Buffers;
 using System.IO.Ports;
-using System.Runtime.InteropServices;
-using System.Text;
 using FancyToolAva.Models;
 using FancyToolAva.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace FancyToolAva.Services
 {
-    /// <summary>
-    /// 单端口会话：一个实例只持有一个 <see cref="SerialPort"/>、一份接收缓冲与一个帧定时器。
-    /// 多端口调试时为每个端口创建一个实例，由 <see cref="SerialPortHub"/> 统一管理。
-    /// </summary>
+    /// <summary>每次成功打开各持有一份端口、读写同步与分帧状态，迟到回调不能接触下一次连接。</summary>
     public class SerialPortSession : ISerialPortService, IDisposable
     {
-        private const int ReceiveReadBufferSize = 4096;
+        private sealed class Binding(SerialPort port, TerminalFrameBuffer frames)
+        {
+            public SerialPort Port { get; } = port;
+            public TerminalFrameBuffer Frames { get; } = frames;
+            public Lock ReadGate { get; } = new();
+            public TerminalTextDecoder? Decoder { get; set; }
+            public SemaphoreSlim Writer { get; } = new(1, 1);
+        }
 
-        private SerialPort? _serialPort;
-        private readonly List<byte> _receiveBuffer = [];
-        private Timer? _frameTimer;
-        private int _frameBreakInterval = 20;
-        private bool _disposed;
+        private readonly Lock _gate = new();
+        private readonly SemaphoreSlim _openGate = new(1, 1);
         private readonly ILogger<SerialPortSession> _logger;
-        private bool _isClosing;
-        private int _timerGen;
-        private readonly object _timerLock = new();
+        private Binding? _current;
+        private long _generation;
+        private volatile int _frameBreakInterval = 20;
+        private bool _disposed;
 
-        public bool IsOpen => _serialPort?.IsOpen ?? false;
+        public bool IsOpen { get { lock (_gate) return _current?.Port.IsOpen == true; } }
 
         public event Action<byte[]>? BytesReceived;
         public event Action<string>? DataReceived;
@@ -34,193 +34,215 @@ namespace FancyToolAva.Services
         public event Action<string>? StatusChanged;
         public event EventHandler<ConnectionEventArgs>? ConnectionStateChanged;
 
-        public SerialPortSession(ILogger<SerialPortSession> logger)
-        {
-            _logger = logger;
-            _logger.LogInformation("SerialPortSession created");
-        }
+        public SerialPortSession(ILogger<SerialPortSession> logger) => _logger = logger;
 
-        public async Task OpenAsync(string portName, int baudRate, Parity parity, int dataBits, StopBits stopBits, CancellationToken ct = default)
+        public async Task OpenAsync(string portName, int baudRate, Parity parity, int dataBits, StopBits stopBits,
+            CancellationToken ct = default)
         {
+            long generation;
+            Binding? previous;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                generation = ++_generation;
+                previous = _current;
+                _current = null;
+            }
+            if (previous is not null) Release(previous);
+
+            // SerialPort.Open 不接受取消令牌。等它真正结束、释放旧句柄后再重试，避免两次打开抢占同一端口。
+            await _openGate.WaitAsync(ct).ConfigureAwait(false);
+            Binding? candidate = null;
             try
             {
-                Close();
-
-                _isClosing = false;
-
-                await Task.Run(() =>
+                lock (_gate) CheckStartup(generation, ct);
+                var port = new SerialPort(portName, baudRate, parity, dataBits, stopBits)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    _serialPort = new SerialPort(portName, baudRate, parity, dataBits, stopBits)
-                    {
-                        ReadTimeout = 500,
-                        WriteTimeout = 500
-                    };
-                    _serialPort.DataReceived += OnSerialDataReceived;
-                    _serialPort.ErrorReceived += OnSerialErrorReceived;
-                    _serialPort.PinChanged += OnSerialPinChanged;
-                    _serialPort.Open();
-                    ct.ThrowIfCancellationRequested();
-                }, ct).ConfigureAwait(false);
+                    ReadTimeout = 500,
+                    WriteTimeout = 500
+                };
+                var binding = candidate = new Binding(port, new TerminalFrameBuffer(
+                    bytes => PublishFrame(port, bytes),
+                    ex => _logger.LogError(ex, "SerialPort frame timer error")));
+                port.DataReceived += OnSerialDataReceived;
+                port.ErrorReceived += OnSerialErrorReceived;
+                port.PinChanged += OnSerialPinChanged;
 
-                _logger.LogInformation("SerialPort opened: {PortName} ({BaudRate},{Parity},{DataBits},{StopBits})",
-                    portName, baudRate, parity, dataBits, stopBits);
+                await Task.Run(port.Open, ct).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    CheckStartup(generation, ct);
+                    _current = binding;
+                    candidate = null;
+                }
 
                 StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_Connected", portName, baudRate, parity, dataBits, stopBits));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Connected, LocalizationRegistry.Get("Serial.Status_ConnectedShort", portName)));
-            }
-            catch (OperationCanceledException)
-            {
-                SafeCleanupSerialPort();
-                _logger.LogWarning("SerialPort open cancelled: {PortName}", portName);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_Cancel"));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, LocalizationRegistry.Get("ServiceStatus.Serial_Timeout")));
-                throw;
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Connected,
+                    LocalizationRegistry.Get("Serial.Status_ConnectedShort", portName)));
+                // 打开期间首个 DataReceived 可能早于句柄交接。
+                ReadAvailable(binding);
             }
             catch (Exception ex)
             {
-                SafeCleanupSerialPort();
-                _logger.LogError(ex, "SerialPort open failed: {PortName}", portName);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_ConnectFail", ex.Message));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, LocalizationRegistry.Get("ServiceStatus.Serial_ConnectFail", ex.Message), ex));
-                throw;
-            }
-        }
-
-        private void SafeCleanupSerialPort()
-        {
-            try
-            {
-                if (_serialPort != null)
+                Binding? active;
+                lock (_gate)
                 {
-                    _serialPort.DataReceived -= OnSerialDataReceived;
-                    _serialPort.ErrorReceived -= OnSerialErrorReceived;
-                    _serialPort.PinChanged -= OnSerialPinChanged;
-                    if (_serialPort.IsOpen) _serialPort.Close();
-                    _serialPort.Dispose();
+                    if (_generation != generation) throw new OperationCanceledException(null, ex);
+                    active = _current;
+                    _current = null;
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "SerialPort safe cleanup error");
+                if (active is not null) Release(active);
+                if (ex is OperationCanceledException) throw;
+                _logger.LogWarning(ex, "SerialPort open failed: {PortName}", portName);
+                string message = LocalizationRegistry.Get("ServiceStatus.Serial_ConnectFail", ex.Message);
+                StatusChanged?.Invoke(message);
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Error, message, ex));
+                throw;
             }
             finally
             {
-                _serialPort = null;
+                if (candidate is not null) Release(candidate);
+                _openGate.Release();
             }
         }
 
-        public void Close()
+        private void CheckStartup(long generation, CancellationToken ct)
         {
-            _isClosing = true;
-            bool wasOpen = _serialPort != null;
-            try
-            {
-                lock (_timerLock) { _frameTimer?.Dispose(); _frameTimer = null; }
-                if (_serialPort != null)
-                {
-                    _serialPort.DataReceived -= OnSerialDataReceived;
-                    _serialPort.ErrorReceived -= OnSerialErrorReceived;
-                    _serialPort.PinChanged -= OnSerialPinChanged;
-                    if (_serialPort.IsOpen)
-                    {
-                        _serialPort.Close();
-                        _logger.LogInformation("SerialPort closed by user");
-                    }
-                    _serialPort.Dispose();
-                    _serialPort = null;
-                }
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_Disconnected"));
-                if (wasOpen)
-                {
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.Disconnected, LocalizationRegistry.Get("ServiceStatus.Serial_Closed")));
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "SerialPort close error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_CloseError", ex.Message));
-            }
+            ct.ThrowIfCancellationRequested();
+            if (_generation != generation) throw new OperationCanceledException();
         }
 
-        public async Task SendAsync(string data, bool isHex, string encoding)
-        {
-            if (_serialPort is not { IsOpen: true })
-            {
-                _logger.LogWarning("SendAsync called but port not open");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_NotOpen"));
-                return;
-            }
+        public void Close() => Close(dispose: false);
 
+        private Binding? DetachLocked(bool dispose)
+        {
+            if (dispose) _disposed = true;
+            ++_generation;
+            var previous = _current;
+            _current = null;
+            return previous;
+        }
+
+        private void Close(bool dispose)
+        {
+            Binding? previous;
+            lock (_gate) previous = DetachLocked(dispose);
+            if (previous is null) return;
+            Release(previous);
+            PublishClosed();
+        }
+
+        public async Task StopAsync()
+        {
+            Binding? previous;
+            Task acquired;
+            long generation;
+            lock (_gate)
+            {
+                previous = DetachLocked(dispose: false);
+                generation = _generation;
+                // 在新 Open 排队前取得关端口的次序。驱动的 Open 与 Dispose 均可能长时间阻塞。
+                acquired = _openGate.WaitAsync();
+            }
+            await acquired.ConfigureAwait(false);
             try
             {
-                byte[] bytes;
-                if (isHex)
-                {
-                    if (!ToolMethod.TryHexStringToBytes(data, out bytes) || bytes.Length == 0)
-                    {
-                        StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_HexInvalid"));
-                        ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                            ConnectionEventType.Error, LocalizationRegistry.Get("ServiceStatus.Serial_HexInvalid")));
-                        return;
-                    }
-                }
-                else
-                {
-                    var mode = encoding switch
-                    {
-                        "UTF8" => ToolMethod.EncodingMode.UTF8,
-                        "ASCII" => ToolMethod.EncodingMode.ASCII,
-                        "GB2312" or "GB18030" => ToolMethod.EncodingMode.GB2312,
-                        _ => ToolMethod.EncodingMode.Auto
-                    };
-                    bytes = ToolMethod.GetEncodedData(data, mode);
-                }
-
-                await _serialPort.BaseStream.WriteAsync(bytes).ConfigureAwait(false);
-                await _serialPort.BaseStream.FlushAsync().ConfigureAwait(false);
-
-                DataSent?.Invoke(bytes);
-                _logger.LogDebug("SerialPort sent {ByteCount} bytes", bytes.Length);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_BytesSent", bytes.Length));
+                if (previous is not null) await Task.Run(() => Release(previous)).ConfigureAwait(false);
             }
-            catch (IOException ex)
+            finally
             {
-                _logger.LogError(ex, "SerialPort send IOException - connection lost");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_SendFail", ex.Message));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Lost, LocalizationRegistry.Get("ServiceStatus.Serial_SendLost", ex.Message), ex));
-                RaiseLostIfOpen();
+                _openGate.Release();
             }
-            catch (InvalidOperationException ex)
+            lock (_gate)
             {
-                _logger.LogError(ex, "SerialPort send InvalidOperation - port closed");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_SendFail", ex.Message));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Lost, LocalizationRegistry.Get("ServiceStatus.Serial_PortClosed", ex.Message), ex));
-                RaiseLostIfOpen();
+                if (previous is null || _generation != generation) return;
+            }
+            PublishClosed();
+        }
+
+        private void PublishClosed()
+        {
+            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_Disconnected"));
+            ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Disconnected,
+                LocalizationRegistry.Get("ServiceStatus.Serial_Closed")));
+        }
+
+        private void Release(Binding binding)
+        {
+            var port = binding.Port;
+            try
+            {
+                port.DataReceived -= OnSerialDataReceived;
+                port.ErrorReceived -= OnSerialErrorReceived;
+                port.PinChanged -= OnSerialPinChanged;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "SerialPort send error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_SendFail", ex.Message));
+                _logger.LogWarning(ex, "SerialPort unsubscribe failed");
             }
+            binding.Frames.Dispose();
+            try { port.Dispose(); }
+            catch (Exception ex) { _logger.LogWarning(ex, "SerialPort close failed"); }
+        }
+
+        public async Task SendAsync(string data, bool isHex, string encoding, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            Binding binding;
+            lock (_gate)
+            {
+                binding = _current ?? throw new InvalidOperationException(LocalizationRegistry.Get("ServiceStatus.Serial_NotOpen"));
+            }
+
+            byte[] bytes;
+            if (isHex)
+            {
+                if (!ToolMethod.TryHexStringToBytes(data, out bytes) || bytes.Length == 0)
+                    throw new FormatException(LocalizationRegistry.Get("ServiceStatus.Serial_HexInvalid"));
+            }
+            else
+            {
+                var mode = encoding switch
+                {
+                    "UTF8" => ToolMethod.EncodingMode.UTF8,
+                    "ASCII" => ToolMethod.EncodingMode.ASCII,
+                    "GB2312" or "GB18030" => ToolMethod.EncodingMode.GB2312,
+                    _ => ToolMethod.EncodingMode.Auto
+                };
+                bytes = ToolMethod.GetEncodedData(data, mode);
+            }
+
+            await binding.Writer.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var stream = binding.Port.BaseStream;
+                await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                ct.ThrowIfCancellationRequested();
+                HandleLoss(binding, ex, "ServiceStatus.Serial_SendLost");
+                throw;
+            }
+            finally
+            {
+                binding.Writer.Release();
+            }
+            if (!IsCurrent(binding.Port)) return;
+            DataSent?.Invoke(bytes);
+            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_BytesSent", bytes.Length));
         }
 
         public string[] GetPortNames() => SerialPortCatalog.GetPortNames();
 
-        public void SetFrameBreakInterval(int ms)
-        {
-            _frameBreakInterval = Math.Max(10, ms);
-        }
+        public void SetFrameBreakInterval(int ms) => _frameBreakInterval = Math.Max(10, ms);
 
         public void SetHandshake(bool rts, bool dtr)
         {
-            if (_serialPort is not { IsOpen: true } port) return;
+            SerialPort? port;
+            lock (_gate) port = _current?.Port;
+            if (port is null) return;
             try
             {
                 port.RtsEnable = rts;
@@ -228,165 +250,124 @@ namespace FancyToolAva.Services
             }
             catch (Exception ex)
             {
+                if (!IsCurrent(port)) return;
                 _logger.LogWarning(ex, "SerialPort set handshake failed");
                 StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_PortError", ex.Message));
             }
         }
 
+        private bool IsCurrent(object? port)
+        {
+            lock (_gate) return _current is not null && ReferenceEquals(_current.Port, port);
+        }
+
         private void OnSerialDataReceived(object? sender, SerialDataReceivedEventArgs e)
+        {
+            Binding? binding;
+            lock (_gate) binding = _current;
+            if (binding is not null && ReferenceEquals(sender, binding.Port)) ReadAvailable(binding);
+        }
+
+        private void ReadAvailable(Binding binding)
         {
             try
             {
-                if (_serialPort is not { IsOpen: true }) return;
-
-                int bytesToRead = _serialPort.BytesToRead;
-                if (bytesToRead <= 0) return;
-
-                byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Max(bytesToRead, ReceiveReadBufferSize));
-                try
+                lock (binding.ReadGate)
                 {
-                    int read = _serialPort.Read(rented, 0, bytesToRead);
-                    if (read > 0)
+                    if (!IsCurrent(binding.Port)) return;
+                    int remaining = binding.Port.BytesToRead;
+                    if (remaining <= 0) return;
+                    byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Min(remaining, 4096));
+                    try
                     {
-                        lock (_receiveBuffer)
+                        while (remaining > 0 && IsCurrent(binding.Port))
                         {
-                            int currentCount = _receiveBuffer.Count;
-                            CollectionsMarshal.SetCount(_receiveBuffer, currentCount + read);
-                            var span = CollectionsMarshal.AsSpan(_receiveBuffer);
-                            rented.AsSpan(0, read).CopyTo(span.Slice(currentCount, read));
+                            int read = binding.Port.Read(rented, 0, Math.Min(remaining, rented.Length));
+                            if (read <= 0) break;
+                            remaining -= read;
+                            binding.Frames.Append(rented.AsSpan(0, read), _frameBreakInterval);
                         }
-                        ResetFrameTimer();
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
                     }
                 }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(rented, clearArray: false);
-                }
             }
-            catch (InvalidOperationException ex)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
             {
-                _logger.LogWarning(ex, "SerialPort data received on closed port");
+                HandleLoss(binding, ex, "ServiceStatus.Serial_ReceiveError");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "SerialPort receive error");
+                if (!IsCurrent(binding.Port)) return;
+                _logger.LogWarning(ex, "SerialPort receive error");
                 StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_ReceiveError", ex.Message));
             }
         }
 
+        private void HandleLoss(Binding binding, Exception ex, string key)
+        {
+            lock (_gate)
+            {
+                if (_current != binding) return;
+                _current = null;
+            }
+            Release(binding);
+            _logger.LogWarning(ex, "SerialPort disconnected");
+            string message = LocalizationRegistry.Get(key, ex.Message);
+            StatusChanged?.Invoke(message);
+            ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Lost, message, ex));
+        }
+
         private void OnSerialErrorReceived(object? sender, SerialErrorReceivedEventArgs e)
         {
-            _logger.LogWarning("SerialPort error received: {EventType}", e.EventType);
-            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_PortError", e.EventType));
-
+            if (!IsCurrent(sender)) return;
+            string message = LocalizationRegistry.Get("ServiceStatus.Serial_PortError", e.EventType);
+            StatusChanged?.Invoke(message);
             if (e.EventType is SerialError.Frame or SerialError.RXOver or SerialError.TXFull or SerialError.RXParity)
-            {
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, LocalizationRegistry.Get("ServiceStatus.Serial_PortError", e.EventType)));
-            }
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Error, message));
         }
 
         private void OnSerialPinChanged(object? sender, SerialPinChangedEventArgs e)
         {
-            _logger.LogDebug("SerialPort pin changed: {EventType}", e.EventType);
-
-            if (e.EventType == SerialPinChange.CDChanged && _serialPort is { IsOpen: true })
-            {
-                bool cdState = _serialPort.CDHolding;
-                _logger.LogInformation("SerialPort CD (Carrier Detect) changed: {CDState}", cdState);
-                StatusChanged?.Invoke(LocalizationRegistry.Get(
-                    "ServiceStatus.Serial_CDSignal",
-                    cdState ? LocalizationRegistry.Get("ServiceStatus.Serial_CDDetect") : LocalizationRegistry.Get("ServiceStatus.Serial_CDLost")));
-
-                if (!cdState)
-                {
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.LineDisconnect, LocalizationRegistry.Get("ServiceStatus.Serial_CDLineDisconnect")));
-                }
-            }
-        }
-
-        private void RaiseLostIfOpen()
-        {
-            if (IsOpen && !_isClosing)
-            {
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Lost, LocalizationRegistry.Get("ServiceStatus.Serial_Disconnected")));
-            }
-        }
-
-        private void ResetFrameTimer()
-        {
-            int gen;
-            lock (_timerLock)
-            {
-                gen = ++_timerGen;
-                _frameTimer?.Dispose();
-                _frameTimer = new Timer(OnTimerTick, gen, _frameBreakInterval, Timeout.Infinite);
-            }
-        }
-
-        private void OnTimerTick(object? state)
-        {
+            if (e.EventType != SerialPinChange.CDChanged || sender is not SerialPort port || !IsCurrent(port)) return;
             try
             {
-                int gen = (int)state!;
-                lock (_timerLock)
-                {
-                    if (gen != _timerGen) return;
-                    _frameTimer?.Dispose();
-                    _frameTimer = null;
-                }
-                FlushReceiveBuffer();
+                bool detected = port.CDHolding;
+                StatusChanged?.Invoke(LocalizationRegistry.Get(detected ? "ServiceStatus.Serial_CDDetect" : "ServiceStatus.Serial_CDLost"));
+                if (!detected)
+                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.LineDisconnect,
+                        LocalizationRegistry.Get("ServiceStatus.Serial_CDLineDisconnect")));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
             {
-                _logger.LogError(ex, "SerialPort frame timer error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_FrameTimerError", ex.Message));
+                _logger.LogDebug(ex, "SerialPort pin callback after disconnect");
             }
         }
 
-        private void FlushReceiveBuffer()
+        private void PublishFrame(SerialPort port, byte[] bytes)
         {
-            byte[] bytes;
-            lock (_receiveBuffer)
+            Binding binding;
+            lock (_gate)
             {
-                if (_receiveBuffer.Count == 0) return;
-                bytes = _receiveBuffer.ToArray();
-                _receiveBuffer.Clear();
+                if (_current?.Port != port) return;
+                binding = _current;
             }
-
-            _logger.LogDebug("SerialPort received {ByteCount} bytes", bytes.Length);
-            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_BytesReceived", bytes.Length));
             BytesReceived?.Invoke(bytes);
-            DataReceived?.Invoke(DecodeBytes(bytes, "Auto"));
-        }
-
-        private static string DecodeBytes(byte[] bytes, string encoding)
-        {
-            var mode = encoding switch
+            if (DataReceived is { } receive)
             {
-                "UTF8" => ToolMethod.EncodingMode.UTF8,
-                "ASCII" => ToolMethod.EncodingMode.ASCII,
-                "GB2312" or "GB18030" => ToolMethod.EncodingMode.GB2312,
-                _ => ToolMethod.EncodingMode.Auto
-            };
-            try
-            {
-                return ToolMethod.GetEncoding(mode).GetString(bytes);
+                binding.Decoder ??= new TerminalTextDecoder(ToolMethod.GetEncoding(ToolMethod.EncodingMode.Auto));
+                string text = binding.Decoder.Decode(bytes);
+                if (text.Length > 0) receive(text);
             }
-            catch
-            {
-                return ToolMethod.ByteArrayToHexString(bytes);
-            }
+            else binding.Decoder = null;
+            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Serial_BytesReceived", bytes.Length));
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            Close();
-            _logger.LogInformation("SerialPortSession disposed");
+            Close(dispose: true);
             GC.SuppressFinalize(this);
         }
     }

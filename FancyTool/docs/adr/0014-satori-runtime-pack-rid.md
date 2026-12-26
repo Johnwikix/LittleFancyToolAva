@@ -1,5 +1,7 @@
 # Satori 运行时的包选择必须与发布 RID 一致
 
+> 2026-12-26 补充。Satori 现随 .NET 11 SDK 发布。新版 VS DesktopBridge 已实际生成未签名的 MSIX、MSIXBundle 和 MSIXUpload，证据与签名边界见[发布脚本与安装包复核](../packaging-review-2026-12-26.md)。
+
 2026-10-22。补充 ADR 0009 的 MSIX 打包说明，记录 Satori GC SDK 引入后 MSIX 打包报错的根因与修复。
 
 `PublishWithSatoriGC` SDK（`10.0.13-satori.38707290103.1`）在 `Sdk/Sdk.targets` 里按 `PublishAot` 决定引用哪一组包：`PublishAot != true` 时引用自包含托管发布用的 `PublishWithSatoriGC.Runtime.$(RuntimeIdentifier)`，`PublishAot == true` 时引用 AOT 用的 `PublishWithSatoriGC.AotSdk.$(RuntimeIdentifier)`，另外按宿主 RID 引用 `PublishWithSatoriGC.AotTools.$(SatoriHostRuntimeIdentifier)`。发布阶段 `Sdk/PublishWithSatoriGC.targets` 的 `_ResolveSatoriPaths` 从 NuGet 资产导入的 `SatoriRuntimePack` / `SatoriAotSdkPack` 项里按 `$(RuntimeIdentifier)` 取运行时路径，取不到就报 `Restore the Satori Runtime pack with the same RID used for publish.`。

@@ -1,4 +1,4 @@
-; Inno Setup script for the FancyTool Windows x64 installer.
+﻿; Inno Setup script for the FancyTool Windows x64 installer.
 ; Compiled by ..\pack-win-installer.ps1, which injects every {#MyApp*} value below
 ; through ISPP /D switches, so paths and version stay in sync with the csproj.
 ; Invoke iscc by hand only for experimentation.
@@ -25,6 +25,8 @@ OutputBaseFilename={#MyAppOutputBaseFilename}
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
+; 与 WindowsInference.props 的 SupportedOSPlatformVersion 及 MSIX 清单一致。
+MinVersion=10.0.18362
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Admin rights are not forced: the PrivilegesRequiredOverridesAllowed dialog lets a
@@ -42,6 +44,10 @@ ChangesEnvironment=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 
+[CustomMessages]
+english.CliPathWarning=The installer could not update your user PATH. Check the CLI directory in Environment Variables.
+chinesesimplified.CliPathWarning=安装程序未能更新用户 PATH，请在环境变量中检查 CLI 目录。
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
@@ -58,47 +64,125 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  CliPathKey = 'Software\Sennpai Studio\FancyTool\Installer\CliPath';
+
 function CliDirectory(): String;
 begin
   Result := ExpandConstant('{app}\cli');
 end;
 
-function PathContains(const Path, Entry: String): Boolean;
+function CliMarkerName(const Entry: String): String;
 begin
-  Result := Pos(';' + LowerCase(Entry) + ';', ';' + LowerCase(Path) + ';') > 0;
+  { 用完整目录区分安装位置。竖线不能出现在 Windows 文件名中。 }
+  Result := Entry;
+  StringChangeEx(Result, '\', '|', True);
+end;
+
+procedure WarnPathUpdate();
+begin
+  Log(CustomMessage('CliPathWarning'));
+  SuppressibleMsgBox(CustomMessage('CliPathWarning'), mbError, MB_OK, IDOK);
+end;
+
+#include "CliPath.iss"
+
+function PathUnchanged(const Expected: String; WasMissing: Boolean): Boolean;
+var
+  Current: String;
+begin
+  if WasMissing then
+    Result := not RegValueExists(HKCU, 'Environment', 'Path')
+  else
+    Result := RegQueryStringValue(HKCU, 'Environment', 'Path', Current) and (Current = Expected);
 end;
 
 procedure AddCliToUserPath();
 var
-  OldPath, NewPath, Entry: String;
+  OldPath, NewPath, Entry, Name, Marker: String;
+  Missing: Boolean;
 begin
   Entry := CliDirectory();
-  if not RegQueryStringValue(HKCU, 'Environment', 'Path', OldPath) then
-    OldPath := '';
-  if PathContains(OldPath, Entry) then
+  if Pos(';', Entry) <> 0 then
+  begin
+    WarnPathUpdate();
     Exit;
-  if (OldPath <> '') and (OldPath[Length(OldPath)] <> ';') then
-    OldPath := OldPath + ';';
-  NewPath := OldPath + Entry;
-  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
+  end;
+
+  OldPath := '';
+  Missing := not RegQueryStringValue(HKCU, 'Environment', 'Path', OldPath);
+  if Missing then
+  begin
+    { 已有值无法读取时不能把它视为空字符串。 }
+    if RegValueExists(HKCU, 'Environment', 'Path') then
+    begin
+      WarnPathUpdate();
+      Exit;
+    end;
+  end;
+  if not TryAppendCliPath(OldPath, Entry, Missing, NewPath, Marker) then
+    Exit;
+
+  { 只有安装器确实追加了条目，卸载时才有权移除。升级时保留原来的标记。 }
+  Name := CliMarkerName(Entry);
+  if not RegWriteStringValue(HKCU, CliPathKey, Name, Marker) then
+  begin
+    WarnPathUpdate();
+    Exit;
+  end;
+  if not PathUnchanged(OldPath, Marker = 'missing') then
+  begin
+    RegDeleteValue(HKCU, CliPathKey, Name);
+    WarnPathUpdate();
+    Exit;
+  end;
+  if not RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath) then
+  begin
+    RegDeleteValue(HKCU, CliPathKey, Name);
+    WarnPathUpdate();
+  end;
 end;
 
 procedure RemoveCliFromUserPath();
 var
-  OldPath, NewPath, Entry: String;
-  P: Integer;
+  OldPath, NewPath, Entry, Name, Marker: String;
+  Updated: Boolean;
 begin
-  if not RegQueryStringValue(HKCU, 'Environment', 'Path', OldPath) then
-    Exit;
   Entry := CliDirectory();
-  P := Pos(';' + LowerCase(Entry) + ';', ';' + LowerCase(OldPath) + ';');
-  if P = 0 then
+  Name := CliMarkerName(Entry);
+  if not RegQueryStringValue(HKCU, CliPathKey, Name, Marker) then
     Exit;
-  NewPath := OldPath;
-  Delete(NewPath, P - 1, Length(Entry) + 1);
-  while (Length(NewPath) > 0) and (NewPath[Length(NewPath)] = ';') do
-    Delete(NewPath, Length(NewPath), 1);
-  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
+  if (Marker <> 'missing') and (Marker <> 'empty') and
+     (Marker <> 'trailing') and (Marker <> 'separator') then
+    Exit;
+  if RegQueryStringValue(HKCU, 'Environment', 'Path', OldPath) then
+  begin
+    NewPath := WithoutInstalledEntry(OldPath, Entry, Marker);
+    if NewPath <> OldPath then
+    begin
+      if not PathUnchanged(OldPath, False) then
+      begin
+        WarnPathUpdate();
+        Exit;
+      end;
+      if (NewPath = '') and (Marker = 'missing') then
+        Updated := RegDeleteValue(HKCU, 'Environment', 'Path')
+      else
+        Updated := RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
+      if not Updated then
+      begin
+        WarnPathUpdate();
+        Exit;
+      end;
+    end;
+  end
+  else if RegValueExists(HKCU, 'Environment', 'Path') then
+  begin
+    WarnPathUpdate();
+    Exit;
+  end;
+  RegDeleteValue(HKCU, CliPathKey, Name);
+  RegDeleteKeyIfEmpty(HKCU, CliPathKey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -109,6 +193,6 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usPostUninstall then
     RemoveCliFromUserPath();
 end;

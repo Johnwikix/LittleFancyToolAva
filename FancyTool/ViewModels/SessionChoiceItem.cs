@@ -61,7 +61,31 @@ namespace FancyToolAva.ViewModels
             }
         }
 
-        private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e) => RaiseAll();
+        private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            // 收发计数和状态栏每帧刷新，均不影响会话选择器。
+            switch (e.PropertyName)
+            {
+                case nameof(Session.ConnectionStatus):
+                    OnPropertyChanged(nameof(State));
+                    break;
+                case nameof(Session.StateText):
+                    OnPropertyChanged(nameof(StateText));
+                    break;
+                case nameof(Session.DisplayName):
+                    OnPropertyChanged(nameof(DisplayName));
+                    break;
+                case nameof(Session.HasUnread):
+                    OnPropertyChanged(nameof(HasUnread));
+                    break;
+                case nameof(Session.UnreadText):
+                    OnPropertyChanged(nameof(UnreadText));
+                    break;
+                case null or "":
+                    RaiseAll();
+                    break;
+            }
+        }
 
         private void RaiseAll()
         {

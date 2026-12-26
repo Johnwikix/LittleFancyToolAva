@@ -1,8 +1,5 @@
-using System.Collections.ObjectModel;
 using System.Text.Json;
 using Avalonia.Platform.Storage;
-using Avalonia.Threading;
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -11,26 +8,20 @@ using FancyToolAva.Utils;
 
 namespace FancyToolAva.ViewModels;
 
-public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncryptionFileItemOwner
+public partial class FileEncryptionViewModel : BatchFileViewModel<EncryptionFileItem>, IViewState
 {
     private readonly IFileEncryptionService _fileEncryptionService;
-    private readonly IFileDialogService _fileDialogService;
-    private readonly INotificationService _notificationService;
-    private readonly IViewStateService _viewStateService;
-    private CancellationTokenSource? _cts;
-    private int _completedCountField;
-    private int _failedCountField;
-    private static readonly object _uniquePathLock = new();
-
     string IViewState.ViewName => "fileEncryptionView";
 
-    public RangeObservableCollection<EncryptionFileItem> FileItems { get; } = [];
-
-    public EncryptionFileItem? SelectedFileItem
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
+    private readonly IDialogService _confirmations;
+    private bool _keyBackedUp;
+    private bool _lastEncrypt;
+    public override string DropHint => LocalizationRegistry.Get("FileEnc.Hint_Drop");
+    protected override Task ResumePendingAsync() => ProcessAsync(_lastEncrypt, unfinishedOnly: true);
+    protected override string FilePickerTitle => LocalizationRegistry.Get("FileEnc.Picker_SelectFiles");
+    protected override string FolderPickerTitle => LocalizationRegistry.Get("FileEnc.Picker_SelectFolder");
+    protected override IReadOnlyList<FilePickerFileType> FileTypes => [FilePickerFileTypes.All];
+    protected override EncryptionFileItem CreateItem(string path) => new(path);
 
     public string? OutputDirectory
     {
@@ -49,8 +40,8 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         {
             if (SetProperty(ref field, value))
             {
+                _keyBackedUp = false;
                 ExportKeyIvCommand.NotifyCanExecuteChanged();
-                ImportKeyIvCommand.NotifyCanExecuteChanged();
             }
         }
     } = string.Empty;
@@ -62,8 +53,8 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         {
             if (SetProperty(ref field, value))
             {
+                _keyBackedUp = false;
                 ExportKeyIvCommand.NotifyCanExecuteChanged();
-                ImportKeyIvCommand.NotifyCanExecuteChanged();
             }
         }
     } = string.Empty;
@@ -73,10 +64,8 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         get => field;
         set
         {
-            if (SetProperty(ref field, value))
-            {
-                OnKeyLengthIndexChanged(value);
-            }
+            if (value is >= 0 and <= 2)
+                SetProperty(ref field, value);
         }
     }
 
@@ -85,82 +74,32 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         get => field;
         set
         {
-            if (SetProperty(ref field, value))
-            {
-                GenerateKey();
-            }
+            if (value is >= 0 and <= 2 && SetProperty(ref field, value))
+                _keyBackedUp = false;
         }
     } = 2;
 
-    public bool IsBusy
-    {
-        get => field;
-        set
-        {
-            if (SetProperty(ref field, value))
-            {
-                AddFilesCommand.NotifyCanExecuteChanged();
-                AddFolderCommand.NotifyCanExecuteChanged();
-                ClearListCommand.NotifyCanExecuteChanged();
-                SelectOutputDirectoryCommand.NotifyCanExecuteChanged();
-                OpenOutputFolderCommand.NotifyCanExecuteChanged();
-                StartEncryptCommand.NotifyCanExecuteChanged();
-                StartDecryptCommand.NotifyCanExecuteChanged();
-                ExportKeyIvCommand.NotifyCanExecuteChanged();
-                ImportKeyIvCommand.NotifyCanExecuteChanged();
-            }
-        }
-    }
-
-    public int TotalCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public int CompletedCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public int FailedCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public double ProgressValue
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public string StatusText
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    } = string.Empty;
-
-    public FileEncryptionViewModel(
-        IFileEncryptionService fileEncryptionService,
-        IFileDialogService fileDialogService,
-        INotificationService notificationService,
-        IViewStateService viewStateService)
+    public FileEncryptionViewModel(IFileEncryptionService fileEncryptionService,
+        IFileDialogService fileDialogService, INotificationService notificationService, IViewStateService viewStateService,
+        IDialogService confirmations)
+        : base(fileDialogService, notificationService, viewStateService)
     {
         _fileEncryptionService = fileEncryptionService;
-        _fileDialogService = fileDialogService;
-        _notificationService = notificationService;
-        _viewStateService = viewStateService;
+        _confirmations = confirmations;
+        viewStateService.Register(this);
+        // 只在首次打开或用户明确要求时生成。修改长度、格式不能覆盖导入的内容。
         GenerateKey();
-        _viewStateService.Register(this);
-        FileItems.CollectionChanged += (_, _) =>
-        {
-            StartEncryptCommand.NotifyCanExecuteChanged();
-            StartDecryptCommand.NotifyCanExecuteChanged();
-            UpdateStatusText();
-        };
-        UpdateStatusText();
+    }
+
+    protected override void RefreshCommands()
+    {
+        SelectOutputDirectoryCommand.NotifyCanExecuteChanged();
+        OpenOutputFolderCommand.NotifyCanExecuteChanged();
+        StartEncryptCommand.NotifyCanExecuteChanged();
+        StartDecryptCommand.NotifyCanExecuteChanged();
+        ExportKeyIvCommand.NotifyCanExecuteChanged();
+        ImportKeyIvCommand.NotifyCanExecuteChanged();
+        GenerateKeyCommand.NotifyCanExecuteChanged();
     }
 
     object IViewState.CaptureState() => new FileEncryptionViewState
@@ -174,78 +113,16 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
     {
         if (state is FileEncryptionViewState s)
         {
-            KeyLengthIndex = s.KeyLengthIndex;
+            KeyLengthIndex = Math.Clamp(s.KeyLengthIndex, 0, 2);
             OutputDirectory = s.OutputDirectory;
-            KeyIvTypeIndex = s.KeyIvTypeIndex;
+            KeyIvTypeIndex = Math.Clamp(s.KeyIvTypeIndex, 0, 2);
         }
     }
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
-    private async Task AddFiles()
-    {
-        IReadOnlyList<FilePickerFileType> filters = [new("All Files") { Patterns = ["*.*"] }];
-        var paths = await _fileDialogService.PickOpenFilesAsync(LocalizationRegistry.Get("FileEnc.Picker_SelectFiles"), filters);
-        if (paths == null) return;
-        await AddPathsAsync(paths);
-    }
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
-    private async Task AddFolder()
-    {
-        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("FileEnc.Picker_SelectFolder"));
-        if (folder == null) return;
-        await AddPathsAsync(new[] { folder });
-    }
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
-    private void ClearList()
-    {
-        FileItems.Clear();
-    }
-
-    void IEncryptionFileItemOwner.Remove(EncryptionFileItem item)
-    {
-        FileItems.Remove(item);
-        UpdateStatusText();
-    }
-
-    public void AddDroppedPaths(IEnumerable<string> paths)
-    {
-        if (IsBusy) return;
-        _ = AddPathsAsync(paths);
-    }
-
-    /// <summary>扫描在后台线程完成（大目录枚举不能占 UI 线程），回到 UI 线程后一次性批量入列表。</summary>
-    private async Task AddPathsAsync(IEnumerable<string> paths)
-    {
-        if (IsBusy) return;
-        string[] roots = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
-        if (roots.Length == 0) return;
-
-        // 已有文件快照在 UI 线程构建：扫描在后台跑，期间其他添加完成会改列表，不能在后台枚举它
-        var existing = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var found = await Task.Run(() => BatchFileScanner.Scan(roots, _ => true, existing))
-            .ConfigureAwait(true);
-        if (IsBusy || found.Count == 0) return;
-
-        var current = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var newItems = new List<EncryptionFileItem>(found.Count);
-        foreach ((string file, _) in found)
-        {
-            if (current.Contains(file)) continue;
-            current.Add(file);
-            newItems.Add(new EncryptionFileItem(file) { Owner = this });
-        }
-        FileItems.AddRange(newItems);
-        UpdateStatusText();
-    }
-
-    private bool CanModify() => !IsBusy;
 
     [RelayCommand(CanExecute = nameof(CanModify))]
     private async Task SelectOutputDirectory()
     {
-        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("FileEnc.Picker_SelectOutputDir"));
+        string? folder = await Dialogs.PickFolderAsync(LocalizationRegistry.Get("FileEnc.Picker_SelectOutputDir"));
         if (folder != null)
         {
             OutputDirectory = folder;
@@ -256,53 +133,123 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
     private void OpenOutputFolder()
     {
         if (!string.IsNullOrEmpty(OutputDirectory))
-            _fileDialogService.OpenInExplorer(OutputDirectory);
+            Dialogs.OpenInExplorer(OutputDirectory);
     }
 
     private bool CanOpenOutputFolder()
-        => !IsBusy && !string.IsNullOrEmpty(OutputDirectory) && Directory.Exists(OutputDirectory!);
+        => CanModify() && !string.IsNullOrWhiteSpace(OutputDirectory);
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanModify))]
     private void GenerateKey()
     {
-        int[] keyLengths = [128, 192, 256];
-        int bitLen = keyLengths[KeyLengthIndex >= 0 && KeyLengthIndex < keyLengths.Length ? KeyLengthIndex : 0];
+        if (!CanModify()) return;
+        int bitLen = 128 + 64 * KeyLengthIndex;
         string keyIvType = GetSelectedKeyIvType();
         Key = ToolMethod.GenerateSymmetricKey(bitLen, keyIvType);
         Iv = ToolMethod.GenerateSymmetricKey(128, keyIvType);
     }
 
-    [RelayCommand(CanExecute = nameof(CanExportImportKeyIv))]
+    [RelayCommand(CanExecute = nameof(CanExportKeyIv))]
     private async Task ExportKeyIv()
     {
-        IReadOnlyList<FilePickerFileType> filters = [new("JSON File") { Patterns = ["*.json"] }];
-        string? path = await _fileDialogService.PickSaveFileAsync(LocalizationRegistry.Get("FileEnc.Picker_ExportKey"), "key-iv.json", filters);
-        if (path == null) return;
-
-        var dto = new KeyIvDto(Key, Iv, GetSelectedKeyIvType());
-        string content = JsonSerializer.Serialize(dto, ViewStatesJsonContext.Default.KeyIvDto);
-        await File.WriteAllTextAsync(path, content);
-        _notificationService.ShowSuccess(LocalizationRegistry.Get("FileEnc.Msg_ExportSuccess", path));
-    }
-
-    [RelayCommand(CanExecute = nameof(CanExportImportKeyIv))]
-    private async Task ImportKeyIv()
-    {
-        IReadOnlyList<FilePickerFileType> filters =
-        [
-            new("JSON File") { Patterns = ["*.json"] },
-            new("All Files") { Patterns = ["*.*"] }
-        ];
-        string? path = await _fileDialogService.PickOpenFileAsync(LocalizationRegistry.Get("FileEnc.Picker_ImportKey"), filters);
-        if (path == null) return;
-
+        if (!CanExportKeyIv()) return;
+        using var work = Operations.Begin();
+        IsBusy = true;
         try
         {
-            string content = await File.ReadAllTextAsync(path);
-            KeyIvDto? dto = JsonSerializer.Deserialize(content, ViewStatesJsonContext.Default.KeyIvDto);
+            await SaveKeyAsync(new KeyIvDto(Key, Iv, GetSelectedKeyIvType()), true, CancellationToken.None);
+        }
+        finally { IsBusy = false; }
+    }
+
+    private bool UsesCurrentKey(KeyIvDto dto) =>
+        Key == dto.Key && Iv == dto.Iv && GetSelectedKeyIvType() == dto.Format;
+
+    private async Task<bool> ConfirmBackupAsync(KeyIvDto dto, CancellationToken ct)
+    {
+        if (!UsesCurrentKey(dto) || ct.IsCancellationRequested) return false;
+        if (_keyBackedUp) return true;
+        var choice = await _confirmations.ConfirmFileKeyBackupAsync();
+        if (ct.IsCancellationRequested || !UsesCurrentKey(dto)) return false;
+        if (choice == FileKeyBackupChoice.Export)
+            return await SaveKeyAsync(dto, false, ct);
+        if (choice != FileKeyBackupChoice.AlreadySaved) return false;
+        _keyBackedUp = true;
+        return true;
+    }
+
+    private async Task<bool> SaveKeyAsync(KeyIvDto dto, bool showSuccess, CancellationToken ct)
+    {
+        try
+        {
+            FileEncryptionService.ValidateKeyAndIv(dto.Key, dto.Iv, dto.Format);
+            IReadOnlyList<FilePickerFileType> filters =
+            [
+                new(LocalizationRegistry.Get("FileEnc.Msg_KeyFile")) { Patterns = ["*.json"] }
+            ];
+            string? path = await Dialogs.PickSaveFileAsync(LocalizationRegistry.Get("FileEnc.Picker_ExportKey"),
+                $"key-iv-{DateTime.Now:yyyyMMdd-HHmmss}.json", filters);
+            if (path == null || ct.IsCancellationRequested || Operations.Stopping || IsDisposed || !UsesCurrentKey(dto))
+                return false;
+
+            // 已有目标可能是当前待加密的源文件、已完成的输出，或指向它们的链接。
+            bool exists = await Task.Run(() => File.Exists(path), ct);
+            var protectedPaths = exists ? FileItems.Select(row => (row.FilePath, row.OutputPath)).ToArray() : [];
+            await Task.Run(() =>
+            {
+                foreach (var (input, outputPath) in protectedPaths)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    AtomicOutputFile.EnsureDifferentPaths(input, path);
+                    if (outputPath != null) AtomicOutputFile.EnsureDifferentPaths(outputPath, path);
+                }
+                using var output = new AtomicOutputFile(path, privateFile: true);
+                using (var stream = File.Open(output.TemporaryPath, FileMode.Truncate, FileAccess.Write, FileShare.None))
+                    JsonSerializer.Serialize(stream, dto, ViewStatesJsonContext.Default.KeyIvDto);
+                output.Commit(ct, overwrite: exists);
+            }, ct);
+            if (ct.IsCancellationRequested || Operations.Stopping || IsDisposed || !UsesCurrentKey(dto)) return false;
+            _keyBackedUp = true;
+            if (showSuccess)
+                Notifications.ShowSuccess(LocalizationRegistry.Get("FileEnc.Msg_ExportSuccess", path));
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex)
+        {
+            if (!Operations.Stopping && !IsDisposed && !ct.IsCancellationRequested)
+                Notifications.ShowError(LocalizationRegistry.Get("FileEnc.Msg_ExportFail", ex.Message));
+            return false;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanModify))]
+    private async Task ImportKeyIv()
+    {
+        if (!CanModify()) return;
+        IReadOnlyList<FilePickerFileType> filters =
+        [
+            new(LocalizationRegistry.Get("FileEnc.Msg_KeyFile")) { Patterns = ["*.json"] },
+            FilePickerFileTypes.All
+        ];
+        string? path = await Dialogs.PickOpenFileAsync(LocalizationRegistry.Get("FileEnc.Picker_ImportKey"), filters);
+        if (path == null || !CanModify()) return;
+
+        using var work = Operations.Begin();
+        IsBusy = true;
+        try
+        {
+            KeyIvDto? dto = await Task.Run(() =>
+            {
+                using var stream = File.OpenRead(path);
+                if (stream.Length > 64 * 1024)
+                    throw new InvalidDataException(LocalizationRegistry.Get("FileEnc.Msg_FileFormatError"));
+                return JsonSerializer.Deserialize(stream, ViewStatesJsonContext.Default.KeyIvDto);
+            });
+            if (Operations.Stopping || IsDisposed) return;
             if (dto == null || string.IsNullOrEmpty(dto.Key) || string.IsNullOrEmpty(dto.Iv))
             {
-                _notificationService.ShowError(LocalizationRegistry.Get("FileEnc.Msg_FileFormatError"));
+                Notifications.ShowError(LocalizationRegistry.Get("FileEnc.Msg_FileFormatError"));
                 return;
             }
 
@@ -313,21 +260,26 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
                 "hex" => 2,
                 _ => null
             };
-            if (formatIndex.HasValue)
-                KeyIvTypeIndex = formatIndex.Value;
+            string format = dto.Format ?? GetSelectedKeyIvType();
+            int bits = FileEncryptionService.ValidateKeyAndIv(dto.Key, dto.Iv, format);
+            KeyLengthIndex = (bits - 128) / 64;
+            if (formatIndex.HasValue) KeyIvTypeIndex = formatIndex.Value;
 
             Key = dto.Key;
             Iv = dto.Iv;
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("FileEnc.Msg_ImportSuccess", Path.GetFileName(path)));
+            _keyBackedUp = true;
+            Notifications.ShowSuccess(LocalizationRegistry.Get("FileEnc.Msg_ImportSuccess", Path.GetFileName(path)));
         }
         catch (Exception ex)
         {
-            _notificationService.ShowError(LocalizationRegistry.Get("FileEnc.Msg_ImportFail", ex.Message));
+            if (!Operations.Stopping && !IsDisposed)
+                Notifications.ShowError(LocalizationRegistry.Get("FileEnc.Msg_ImportFail", ex.Message));
         }
+        finally { IsBusy = false; }
     }
 
-    private bool CanExportImportKeyIv()
-        => !IsBusy && !string.IsNullOrEmpty(Key) && !string.IsNullOrEmpty(Iv);
+    private bool CanExportKeyIv()
+        => CanModify() && !string.IsNullOrEmpty(Key) && !string.IsNullOrEmpty(Iv);
 
     private string GetSelectedKeyIvType() => KeyIvTypeIndex switch
     {
@@ -336,11 +288,6 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         2 => "hex",
         _ => "text"
     };
-
-    private void OnKeyLengthIndexChanged(int value)
-    {
-        GenerateKey();
-    }
 
     [RelayCommand(CanExecute = nameof(CanStartProcess))]
     private async Task StartEncrypt()
@@ -354,148 +301,39 @@ public partial class FileEncryptionViewModel : ViewModelBase, IViewState, IEncry
         await ProcessAsync(false);
     }
 
-    private bool CanStartProcess() => !IsBusy && FileItems.Count > 0;
+    private bool CanStartProcess() => HasWork();
 
-    private async Task ProcessAsync(bool encrypt)
+    private async Task ProcessAsync(bool encrypt, bool unfinishedOnly = false)
     {
-        if (string.IsNullOrEmpty(OutputDirectory))
+        if (!CanStartProcess()) return;
+        string key = Key;
+        string iv = Iv;
+        string format = GetSelectedKeyIvType();
+        try
         {
-            string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("FileEnc.Picker_SelectOutputDir"));
-            if (folder == null) return;
-            OutputDirectory = folder;
+            FileEncryptionService.ValidateKeyAndIv(key, iv, format);
         }
-
-        if (!Directory.Exists(OutputDirectory))
+        catch (Exception ex)
         {
-            _notificationService.ShowError(LocalizationRegistry.Get("FileEnc.Msg_OutputDirMissing"));
+            Notifications.ShowWarn(LocalizationRegistry.Get("FileEnc.Msg_InvalidKey", ex.Message));
             return;
         }
 
-        if (string.IsNullOrEmpty(Key) || string.IsNullOrEmpty(Iv))
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("FileEnc.Msg_NeedKeyAndIv"));
-            return;
-        }
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        TotalCount = FileItems.Count;
-        CompletedCount = 0;
-        FailedCount = 0;
-        _completedCountField = 0;
-        _failedCountField = 0;
-        ProgressValue = 0;
-        UpdateStatusText();
-
-        string action = encrypt
-            ? LocalizationRegistry.Get("FileEnc.Action_Encrypt")
-            : LocalizationRegistry.Get("FileEnc.Action_Decrypt");
-        var inProgress = encrypt ? EncryptionFileStatus.Encrypting : EncryptionFileStatus.Decrypting;
-        string keyIvType = GetSelectedKeyIvType();
-
-        foreach (var item in FileItems)
-        {
-            item.Status = EncryptionFileStatus.Pending;
-            string baseName = encrypt
-                ? item.FileName + ".enc"
-                : StripEncExtension(item.FileName);
-            item.OutputPath = ResolveUniqueOutputPath(OutputDirectory!, baseName);
-        }
-
-        await Parallel.ForEachAsync(FileItems,
-            new ParallelOptions
-            {
-                MaxDegreeOfParallelism = Environment.ProcessorCount,
-                CancellationToken = _cts.Token
-            },
-            async (item, ct) =>
-            {
-                item.Status = inProgress;
-                item.Progress = 0;
-                var progress = new ThrottledProgress<double>(p =>
-                {
-                    item.Progress = p;
-                }, TimeSpan.FromMilliseconds(50));
-                try
-                {
-                    string outputPath = item.OutputPath!;
-                    if (encrypt)
-                    {
-                        await _fileEncryptionService.EncryptFileAsync(item.FilePath, outputPath, Key, Iv, progress, ct, keyIvType);
-                    }
-                    else
-                    {
-                        await _fileEncryptionService.DecryptFileAsync(item.FilePath, outputPath, Key, Iv, progress, ct, keyIvType);
-                    }
-                    item.Progress = 1.0;
-                    item.Status = EncryptionFileStatus.Completed;
-                }
-                catch (OperationCanceledException)
-                {
-                    item.Status = EncryptionFileStatus.Pending;
-                }
-                catch (Exception ex)
-                {
-                    item.Status = EncryptionFileStatus.Failed;
-                    item.ErrorMessage = ex.Message;
-                }
-                finally
-                {
-                    bool isFailed = item.Status == EncryptionFileStatus.Failed;
-                    if (isFailed)
-                        Interlocked.Increment(ref _failedCountField);
-                    int processed = Interlocked.Increment(ref _completedCountField);
-                    int failed = Volatile.Read(ref _failedCountField);
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        CompletedCount = processed - failed;
-                        FailedCount = failed;
-                        ProgressValue = (double)processed / TotalCount;
-                        UpdateStatusText();
-                    });
-                }
-            });
-
-        IsBusy = false;
-
-        if (FailedCount == 0)
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("FileEnc.Msg_Done", action, TotalCount));
-        else
-            _notificationService.ShowWarn(LocalizationRegistry.Get("FileEnc.Msg_PartialFail", action, FailedCount, TotalCount));
+        await RunBatchAsync(OutputDirectory, LocalizationRegistry.Get("FileEnc.Picker_SelectOutputDir"),
+            path => OutputDirectory = path, Math.Min(4, Environment.ProcessorCount),
+            item => encrypt ? item.FileName + ".enc" : StripEncExtension(item.FileName),
+            item => item.Status = encrypt ? EncryptionFileStatus.Encrypting : EncryptionFileStatus.Decrypting,
+            (input, output, progress, ct) => encrypt
+                ? _fileEncryptionService.EncryptFileAsync(input, output, key, iv, progress, ct, format, overwrite: false)
+                : _fileEncryptionService.DecryptFileAsync(input, output, key, iv, progress, ct, format, overwrite: false),
+            unfinishedOnly: unfinishedOnly, onStarting: () => _lastEncrypt = encrypt,
+            confirmStart: encrypt ? ct => ConfirmBackupAsync(new KeyIvDto(key, iv, format), ct) : null);
     }
 
-    private string ResolveUniqueOutputPath(string folder, string baseName)
+    private static string StripEncExtension(string name)
     {
-        lock (_uniquePathLock)
-        {
-            string basePath = Path.Combine(folder, baseName);
-            if (!File.Exists(basePath))
-                return basePath;
-
-            string nameWithoutExt = Path.GetFileNameWithoutExtension(baseName);
-            string ext = Path.GetExtension(baseName);
-            for (int i = 1; ; i++)
-            {
-                string candidate = Path.Combine(folder, $"{nameWithoutExt}_{i}{ext}");
-                if (!File.Exists(candidate))
-                    return candidate;
-            }
-        }
-    }
-
-    private static string StripEncExtension(string fileName)
-    {
-        string ext = Path.GetExtension(fileName);
-        return ext.Equals(".enc", StringComparison.OrdinalIgnoreCase)
-            ? Path.GetFileNameWithoutExtension(fileName)
-            : fileName;
-    }
-
-    private void UpdateStatusText()
-    {
-        StatusText = FileItems.Count == 0
-            ? LocalizationRegistry.Get("FileEnc.Status_Files")
-            : LocalizationRegistry.Get("FileEnc.Status_FileCount", FileItems.Count);
+        if (!name.EndsWith(".enc", StringComparison.OrdinalIgnoreCase)) return name;
+        string stem = name[..^4];
+        return stem is "" or "." or ".." ? name + ".dec" : stem;
     }
 }

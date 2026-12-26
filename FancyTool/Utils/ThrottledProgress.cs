@@ -1,44 +1,49 @@
 using Avalonia.Threading;
 
-namespace FancyToolAva.Utils
+namespace FancyToolAva.Utils;
+
+/// <summary>每个任务最多保留一个 UI 回调，下一次采样由新的报告触发，空闲时没有计时器。</summary>
+public sealed class ThrottledProgress<T>(Action<T> action, TimeSpan interval) : IProgress<T>, IDisposable
 {
-    public sealed class ThrottledProgress<T> : IProgress<T>
+    private readonly long _intervalMs = (long)interval.TotalMilliseconds;
+    private readonly object _gate = new();
+    private T _latest = default!;
+    private long _nextTick;
+    private bool _posted;
+    private bool _disposed;
+
+    public void Report(T value)
     {
-        private readonly Action<T> _action;
-        private readonly DispatcherTimer _timer;
-        private T _latest = default!;
-        private bool _hasPending;
-        private readonly object _lock = new();
-
-        public ThrottledProgress(Action<T> action, TimeSpan interval)
+        lock (_gate)
         {
-            _action = action;
-            _timer = new DispatcherTimer { Interval = interval };
-            _timer.Tick += OnTick;
-            _timer.Start();
+            if (_disposed) return;
+            _latest = value;
+            long now = Environment.TickCount64;
+            if (_posted || now < _nextTick) return;
+            _nextTick = now + _intervalMs;
+            _posted = true;
         }
+        Dispatcher.UIThread.Post(Publish, DispatcherPriority.Background);
+    }
 
-        public void Report(T value)
+    private void Publish()
+    {
+        T value;
+        lock (_gate)
         {
-            lock (_lock)
-            {
-                _latest = value;
-                _hasPending = true;
-            }
+            if (_disposed) return;
+            _posted = false;
+            value = _latest;
         }
+        action(value);
+    }
 
-        private void OnTick(object? sender, EventArgs e)
+    public void Dispose()
+    {
+        lock (_gate)
         {
-            T value;
-            bool hasPending;
-            lock (_lock)
-            {
-                if (!_hasPending) return;
-                value = _latest;
-                hasPending = true;
-                _hasPending = false;
-            }
-            if (hasPending) _action(value);
+            _disposed = true;
+            _latest = default!;
         }
     }
 }

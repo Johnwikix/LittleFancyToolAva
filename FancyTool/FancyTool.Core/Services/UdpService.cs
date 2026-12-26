@@ -7,274 +7,214 @@ using System.Text;
 
 namespace FancyToolAva.Services
 {
-    public class UdpService : IUdpService, IDisposable
+    public class UdpService : IUdpService
     {
-        private UdpClient? _udpClient;
-        private CancellationTokenSource? _cts;
-        private bool _disposed;
-        private readonly List<byte> _receiveBuffer = [];
+        private readonly Lock _gate = new();
+        private readonly TerminalOperations _operations = new();
         private readonly ILogger<UdpService> _logger;
+        private UdpClient? _udpClient;
+        private bool _disposed;
+        private long _generation;
 
-        public bool IsRunning => _udpClient != null;
+        public bool IsRunning { get { lock (_gate) return _udpClient is not null; } }
 
         public event Action<byte[]>? BytesReceived;
         public event Action<byte[]>? DataSent;
         public event Action<string>? StatusChanged;
         public event EventHandler<ConnectionEventArgs>? ConnectionStateChanged;
 
-        public UdpService(ILogger<UdpService> logger)
-        {
-            _logger = logger;
-            _logger.LogInformation("UdpService created");
-        }
+        public UdpService(ILogger<UdpService> logger) => _logger = logger;
 
-        public async Task StartAsync(string localAddress, int localPort, string? multicastAddress = null, int? multicastPort = null, CancellationToken ct = default)
+        public async Task StartAsync(string localAddress, int localPort, string? multicastAddress = null,
+            int? multicastPort = null, CancellationToken ct = default)
         {
+            long generation;
+            UdpClient? previous;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                generation = ++_generation;
+                previous = _udpClient;
+                _udpClient = null;
+            }
+            previous?.Dispose();
+
             try
             {
-                Stop();
-                _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var bind = BindEndpoint.ForUdp(localAddress, localPort);
+                var ip = BindEndpoint.RequireAddress(localAddress);
+                if (multicastAddress is not null && (!BindEndpoint.IsMulticastAddress(multicastAddress)
+                    || IPAddress.Parse(multicastAddress).AddressFamily != ip.AddressFamily))
+                    throw new ArgumentException(LocalizationRegistry.Get("Udp.Msg_InvalidMulticast"), nameof(multicastAddress));
 
-                await Task.Run(() =>
+                var client = await Task.Run(() =>
                 {
-                    ct.ThrowIfCancellationRequested();
-                    _udpClient = new UdpClient();
-                    _udpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                    _udpClient.Client.Bind(new IPEndPoint(bind.Address, bind.Port));
-                    ct.ThrowIfCancellationRequested();
-
-                    if (!string.IsNullOrEmpty(multicastAddress) && IPAddress.TryParse(multicastAddress, out var multicastIp))
+                    lock (_gate)
                     {
-                        _udpClient.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 32);
-                        _udpClient.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastLoopback, false);
-                        _udpClient.JoinMulticastGroup(multicastIp);
+                        ct.ThrowIfCancellationRequested();
+                        if (_generation != generation) throw new OperationCanceledException();
+                        var candidate = new UdpClient(ip.AddressFamily);
+                        try
+                        {
+                            candidate.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                            candidate.Client.Bind(new IPEndPoint(ip, localPort));
+                            if (multicastAddress is not null)
+                                JoinGroup(candidate, ip, IPAddress.Parse(multicastAddress));
+                            ct.ThrowIfCancellationRequested();
+                            _udpClient = candidate;
+                            return candidate;
+                        }
+                        catch
+                        {
+                            candidate.Dispose();
+                            throw;
+                        }
                     }
                 }, ct).ConfigureAwait(false);
-
-                if (!string.IsNullOrEmpty(multicastAddress) && IPAddress.TryParse(multicastAddress, out var multicastIp))
+                lock (_gate)
                 {
-                    _logger.LogInformation("UDP joined multicast: {Address}:{Port}", multicastAddress, multicastPort ?? localPort);
-                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_MulticastJoined", multicastAddress, multicastPort ?? localPort));
+                    if (_generation != generation) throw new OperationCanceledException();
                 }
+                if (multicastAddress is not null)
+                    // 组播端口是发送目标。接收组实际加入本地绑定端口。
+                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_MulticastJoined", multicastAddress, localPort));
 
-                _logger.LogInformation("UDP started: {Address}:{Port}", localAddress, localPort);
-                var startedMsg = LocalizationRegistry.Get("ServiceStatus.Udp_Started", localAddress, localPort);
-                StatusChanged?.Invoke(startedMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Connected, startedMsg));
-                _ = ReceiveLoopAsync(_cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                SafeCleanupUdp();
-                _logger.LogWarning("UDP start cancelled: {Address}:{Port}", localAddress, localPort);
-                var cancelMsg = LocalizationRegistry.Get("ServiceStatus.Udp_StartCancelled");
-                StatusChanged?.Invoke(cancelMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, cancelMsg));
-                throw;
+                string started = LocalizationRegistry.Get("ServiceStatus.Udp_Started", localAddress, localPort);
+                StatusChanged?.Invoke(started);
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Connected, started));
+                _ = _operations.Track(ReceiveLoopAsync(client));
             }
             catch (Exception ex)
             {
-                SafeCleanupUdp();
-                _logger.LogError(ex, "UDP start failed: {Address}:{Port}", localAddress, localPort);
-                var failMsg = LocalizationRegistry.Get("ServiceStatus.Udp_StartFail", ex.Message);
-                StatusChanged?.Invoke(failMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, failMsg, ex));
+                UdpClient? active;
+                lock (_gate)
+                {
+                    if (_generation != generation) throw new OperationCanceledException(null, ex);
+                    active = _udpClient;
+                    _udpClient = null;
+                }
+                active?.Dispose();
+                if (ex is OperationCanceledException) throw;
+                _logger.LogWarning(ex, "UDP start failed: {Address}:{Port}", localAddress, localPort);
+                string message = LocalizationRegistry.Get("ServiceStatus.Udp_StartFail", ex.Message);
+                StatusChanged?.Invoke(message);
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Error, message, ex));
                 throw;
             }
         }
 
-        private void SafeCleanupUdp()
+        private static void JoinGroup(UdpClient client, IPAddress local, IPAddress group)
         {
-            try
-            {
-                _udpClient?.Close();
-                _udpClient?.Dispose();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "UDP safe cleanup error");
-            }
-            finally
-            {
-                _udpClient = null;
-            }
+            var level = local.AddressFamily == AddressFamily.InterNetworkV6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
+            client.Client.SetSocketOption(level, SocketOptionName.MulticastTimeToLive, 32);
+            client.MulticastLoopback = false;
+            if (local.AddressFamily == AddressFamily.InterNetwork && !local.Equals(IPAddress.Any))
+                client.JoinMulticastGroup(group, local);
+            else
+                client.JoinMulticastGroup(group);
         }
 
-        public void Stop()
+        public void Stop() => Stop(dispose: false);
+
+        private void Stop(bool dispose)
         {
-            bool wasRunning = _udpClient != null;
-            try
+            UdpClient? previous;
+            lock (_gate)
             {
-                _cts?.Cancel();
-                _cts?.Dispose();
-                _cts = null;
-
-                _udpClient?.Close();
-                _udpClient?.Dispose();
+                if (dispose) _disposed = true;
+                ++_generation;
+                previous = _udpClient;
                 _udpClient = null;
-
-                lock (_receiveBuffer) { _receiveBuffer.Clear(); }
-
-                _logger.LogInformation("UDP stopped");
-                var stoppedMsg = LocalizationRegistry.Get("ServiceStatus.Udp_Stopped");
-                StatusChanged?.Invoke(stoppedMsg);
-                if (wasRunning)
-                {
-                    ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                        ConnectionEventType.Disconnected, stoppedMsg));
-                }
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "UDP stop error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_StopError", ex.Message));
-            }
+            if (previous is null) return;
+            previous.Dispose();
+            string stopped = LocalizationRegistry.Get("ServiceStatus.Udp_Stopped");
+            StatusChanged?.Invoke(stopped);
+            ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Disconnected, stopped));
         }
 
-        public async Task SendAsync(string data, bool isHex, string remoteAddress, int remotePort)
+        public async Task SendAsync(string data, bool isHex, string remoteAddress, int remotePort, CancellationToken ct = default)
         {
-            if (_udpClient == null)
+            ct.ThrowIfCancellationRequested();
+            UdpClient client;
+            lock (_gate)
             {
-                _logger.LogWarning("SendAsync called but UDP client is null");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_NotReady"));
-                return;
+                client = _udpClient ?? throw new InvalidOperationException(LocalizationRegistry.Get("ServiceStatus.Udp_NotReady"));
             }
+            var ip = BindEndpoint.RequireAddress(remoteAddress);
+            if (remotePort is < 1 or > 65535)
+                throw new ArgumentOutOfRangeException(nameof(remotePort), LocalizationRegistry.Get("Udp.Msg_InvalidRemotePort"));
 
-            try
+            byte[] bytes;
+            if (isHex)
             {
-                byte[] bytes;
-                if (isHex)
-                {
-                    if (!ToolMethod.TryHexStringToBytes(data, out bytes))
-                    {
-                        var hexMsg = LocalizationRegistry.Get("ServiceStatus.Udp_HexInvalid");
-                        StatusChanged?.Invoke(hexMsg);
-                        ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                            ConnectionEventType.Error, hexMsg));
-                        return;
-                    }
-                }
-                else
-                {
-                    bytes = Encoding.UTF8.GetBytes(data);
-                }
+                if (!ToolMethod.TryHexStringToBytes(data, out bytes) || bytes.Length == 0)
+                    throw new FormatException(LocalizationRegistry.Get("ServiceStatus.Udp_HexInvalid"));
+            }
+            else bytes = Encoding.UTF8.GetBytes(data);
 
-                var endpoint = new IPEndPoint(
-                    IPAddress.TryParse(remoteAddress, out var ip) ? ip : IPAddress.Loopback,
-                    remotePort);
-
-                await _udpClient.SendAsync(bytes, bytes.Length, endpoint).ConfigureAwait(false);
-                DataSent?.Invoke(bytes);
-                _logger.LogDebug("UDP sent {ByteCount} bytes to {Address}:{Port}",
-                    bytes.Length, remoteAddress, remotePort);
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_Sent", bytes.Length));
-            }
-            catch (SocketException ex) when (
-                ex.SocketErrorCode == SocketError.NetworkDown ||
-                ex.SocketErrorCode == SocketError.NetworkUnreachable ||
-                ex.SocketErrorCode == SocketError.HostUnreachable)
+            await client.SendAsync(bytes, new IPEndPoint(ip, remotePort), ct).ConfigureAwait(false);
+            lock (_gate)
             {
-                _logger.LogError(ex, "UDP send failed - network unavailable");
-                var detailMsg = LocalizationRegistry.Get("ServiceStatus.Udp_NetworkUnreachDetail", ex.Message);
-                var shortMsg = LocalizationRegistry.Get("ServiceStatus.Udp_NetworkUnreach");
-                StatusChanged?.Invoke(detailMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, shortMsg, ex));
+                if (_udpClient != client) return;
             }
-            catch (ObjectDisposedException ex)
-            {
-                _logger.LogWarning(ex, "UDP send on disposed client");
-                var closedMsg = LocalizationRegistry.Get("ServiceStatus.Udp_ConnectionClosed", ex.Message);
-                var closedShort = LocalizationRegistry.Get("ServiceStatus.Udp_Closed");
-                StatusChanged?.Invoke(closedMsg);
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Lost, closedShort, ex));
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "UDP send error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_SendFail", ex.Message));
-            }
+            DataSent?.Invoke(bytes);
+            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_Sent", bytes.Length));
         }
 
         public void SetFrameBreakInterval(int ms)
         {
+            // UDP 保留报文边界，无需帧间隔。
         }
 
-        private async Task ReceiveLoopAsync(CancellationToken ct)
+        private async Task ReceiveLoopAsync(UdpClient client)
         {
             try
             {
-                while (!ct.IsCancellationRequested && _udpClient != null)
+                while (true)
                 {
                     UdpReceiveResult result;
                     try
                     {
-                        result = await _udpClient.ReceiveAsync(ct);
+                        result = await client.ReceiveAsync().ConfigureAwait(false);
                     }
-                    catch (SocketException ex) when (
-                        ex.SocketErrorCode == SocketError.NetworkDown ||
-                        ex.SocketErrorCode == SocketError.NetworkUnreachable)
+                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
                     {
-                        _logger.LogError(ex, "UDP receive - network unavailable, stopping");
-                        var stoppedMsg = LocalizationRegistry.Get("ServiceStatus.Udp_NetworkStopped");
-                        var netMsg = LocalizationRegistry.Get("ServiceStatus.Udp_NetworkUnreach");
-                        StatusChanged?.Invoke(stoppedMsg);
-                        ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                            ConnectionEventType.Lost, netMsg));
-                        Stop();
-                        return;
+                        // Windows 会把上次发送的 ICMP 端口不可达报告到下一次接收。仍应继续接收后续报文。
+                        StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_ReceiveLoopError", ex.Message));
+                        continue;
                     }
-                    AppendToBuffer(result.Buffer);
+                    lock (_gate)
+                    {
+                        if (_udpClient != client) return;
+                    }
+                    BytesReceived?.Invoke(result.Buffer);
+                    StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_Received", result.Buffer.Length));
                 }
             }
-            catch (OperationCanceledException) { }
-            catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "UDP receive loop error");
-                StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_ReceiveLoopError", ex.Message));
-                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(
-                    ConnectionEventType.Error, LocalizationRegistry.Get("ServiceStatus.Udp_ReceiveLoopError", ex.Message), ex));
+                lock (_gate)
+                {
+                    if (_udpClient != client) return;
+                    _udpClient = null;
+                }
+                client.Dispose();
+                _logger.LogError(ex, "UDP receive failed");
+                string message = LocalizationRegistry.Get("ServiceStatus.Udp_ReceiveLoopError", ex.Message);
+                StatusChanged?.Invoke(message);
+                ConnectionStateChanged?.Invoke(this, new ConnectionEventArgs(ConnectionEventType.Lost, message, ex));
             }
         }
 
-        private void AppendToBuffer(byte[] data)
+        public Task StopAsync()
         {
-            FlushReceiveBuffer(data);
-        }
-
-        private void FlushReceiveBuffer(byte[]? bytes = null)
-        {
-            byte[] payload;
-            lock (_receiveBuffer)
-            {
-                if (bytes is null)
-                {
-                    if (_receiveBuffer.Count == 0) return;
-                    payload = [.. _receiveBuffer];
-                    _receiveBuffer.Clear();
-                }
-                else
-                {
-                    payload = bytes;
-                }
-            }
-            BytesReceived?.Invoke(payload);
-            _logger.LogDebug("UDP received {ByteCount} bytes", payload.Length);
-            StatusChanged?.Invoke(LocalizationRegistry.Get("ServiceStatus.Udp_Received", payload.Length));
+            Stop(dispose: false);
+            return _operations.DrainAsync();
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            Stop();
-            _logger.LogInformation("UdpService disposed");
+            Stop(dispose: true);
             GC.SuppressFinalize(this);
         }
     }

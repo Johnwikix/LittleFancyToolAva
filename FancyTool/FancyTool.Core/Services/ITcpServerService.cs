@@ -6,6 +6,7 @@ namespace FancyToolAva.Services
     public interface ITcpServerService : IDisposable
     {
         bool IsRunning { get; }
+        bool HasClients { get; }
         ObservableCollection<string> ConnectedClients { get; }
         event Action<byte[]>? BytesReceived;
         event Action<byte[]>? DataSent;
@@ -17,7 +18,9 @@ namespace FancyToolAva.Services
         Task ConnectClientAsync(string address, int port, CancellationToken ct);
         void DisconnectClient();
         void DisconnectClient(string endpoint);
-        Task SendAsync(string data, bool isHex, string? targetClient = null);
+        /// <summary>停止会话，等待仍在执行的后台 I/O 清理完毕。</summary>
+        Task StopAsync();
+        Task SendAsync(string data, bool isHex, string? targetClient = null, CancellationToken ct = default);
         bool EnableFrameBreak { get; set; }
         void SetFrameBreakInterval(int ms);
     }

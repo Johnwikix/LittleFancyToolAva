@@ -46,31 +46,33 @@
 
 </div>
 
-The MSIX edition requires a valid full license or an unexpired Store trial. All tools are locked when the trial expires, the license is inactive, or verification fails. Expired trials offer a purchase option; verification errors explain the problem. Settings shows the current license status and trial expiration. Losing authorization during use ends the tool session and reopens the license screen; unfinished output files may be incomplete. Non-MSIX Windows and Linux releases remain fully unlocked. See the [license policy](FancyTool/docs/adr/0016-msix-application-license.md).
+The MSIX app checks for a full or unexpired trial license at startup. An unsuccessful initial check keeps tools locked. A transient query failure during a verified session preserves the last decision without extending a trial. Explicit revocation or expiration locks the window, stops work and returns to the license screen. Standalone Windows and Linux distributions work without Store licensing. See [license checks](FancyTool/docs/adr/0016-msix-application-license.md) and [transient failures](FancyTool/docs/adr/0020-license-transient-failure-retention.md).
 
 <br>
 
 ## 🌟 Features
 
+Search Home by tool name, task or format. Enter opens the first result and Esc clears the search. Browsing and searching leave communication services, model downloads and key generation idle. Open tools keep their current session when you change pages.
+
 ### 🛰️ Communication Debug
 
-- 🛰️ **Serial Port Debug**: send / receive over COM ports via `System.IO.Ports`
-- 🌐 **TCP Server**: TCP server-side debug tool with connection management, plus an independent link-test mode for TCP bandwidth
-- 📡 **UDP Communication**: UDP send / receive debug with HEX / ASCII switching, plus an independent link-test mode for UDP bandwidth and packet loss
+- Serial, TCP and UDP support multiple sessions with separate or merged logs. Pausing auto-scroll keeps receiving and recording data.
+- Use TCP in server or client mode. Servers can target selected clients or clear the selection to broadcast. UDP supports unicast and multicast.
+- TCP and UDP link tests measure throughput. UDP also tracks packet loss. Starting a link test stops the active debug sessions on that page.
 
 ### 🔐 Encryption & Encoding
 
 - 🔒 **Symmetric Ciphers**: DES, AES, SM4 (national cipher)
 - 🔑 **Asymmetric Ciphers**: RSA, SM2 (national cipher) key pair generation and encryption
 - #️⃣ **Hashing**: MD5, SHA family, SM3 (national cipher) digests
-- 🅱️ **Base64 Codec**: Base64 encode / decode for text
+- 🅱️ **Base64** encodes and decodes UTF-8 text. Long inputs use a preview. Copy and conversion operate on the full text.
 
 ### 🗂️ File & Image Tools
 
-- 📁 **Folder Compare**: compare two folders and list differences by relative path, SHA-256 hash, and music title
-- 🔐 **File Encryption**: batch file-level encryption / decryption with progress tracking
-- 🖼️ **Image → Base64**: convert an image into a Base64 string
-- 🖼️ **Image Convert**: batch image format conversion (jpg / png / bmp / webp / tiff / dds / jxl / heic / ico, powered by SkiaSharp)
+- 📁 **Folder Compare** matches relative paths, optionally comparing SHA-256 digests and music titles. Read errors appear separately.
+- 🔐 **File Encryption** processes batches using AES. Before using a new or edited key, export the key and IV or confirm that you have a backup. Store the plain-text JSON securely and separately from the encrypted files. The app discards file keys on exit.
+- 🖼️ **Image ↔ Base64** converts in both directions. Large previews may be scaled down. Saving uses the full resolution.
+- 🖼️ **Image Convert** writes JPEG, PNG, BMP, WebP, TIFF, DDS, JXL, ICO and GIF. HEIC output is available on Windows. Animated inputs use the first frame. Drop files or folders into either batch tool and retry unfinished items after cancellation or partial failure.
 
 Image enhancement offers four models: RealESRGAN x4plus, x4plus anime, general x4v3 and ClearReality V1, with 2× / 4× output and ClearReality selected by default. Models with noncommercial licenses have been removed. Legacy selections of removed models fall back to ClearReality; other model selections and valid scales are preserved. See the [model removal decision](FancyTool/docs/adr/0015-remove-noncommercial-image-models.md).
 
@@ -78,7 +80,7 @@ Transparent image conversion and alpha compositing use SIMD acceleration. See th
 
 ### 🎬 Video Transcoding
 
-Video transcoding runs FFmpeg in-process (GPL shared libraries bundled with the app) and batch-converts common container × video/audio codec combinations, with GIF export. The Filters and Quality tabs add the following enhancements:
+Video transcoding uses in-process FFmpeg for batch conversion, trimming and GIF export. A peak frame rate caps faster input while preserving slower sources. Fixed frame rate produces a regular output cadence.
 
 Concatenate mode: check it to merge all videos in list order into a single file. Use each row's up/down buttons to reorder, set a per-clip loop count (how many times the clip repeats in the output), and keep each clip's own trim range. Mismatched resolutions are scaled to the first video with letterboxing; frame rates keep each clip's original timing. The output is encoded in a single pass with no intermediate files. AI super-resolution and interpolation are unavailable in this mode. See [ADR 0018](FancyTool/docs/adr/0018-concat-mode.md).
 
@@ -100,45 +102,47 @@ Audio transcoding also runs FFmpeg in-process with batch conversion, writing tag
 
 ### ⌨️ Command Line (CLI)
 
-Every GUI capability is also available as `fancy-tool`, running on the same service implementation as the interface (`FancyTool.Core`): symmetric / asymmetric ciphers and keygen, hashing, Base64, batch file encryption and folder compare, image Base64 / conversion / super-resolution, video probe / preview / transcode / concat, audio probe and conversion, serial port, TCP / UDP debugging plus bandwidth and packet-loss tests, and model management — 18 command groups and 56 commands, each with its own `-help`.
+The `fancy-tool` CLI shares `FancyTool.Core` with the desktop app. Its 18 groups and 56 commands cover text, files, images, media, communication, models and skill installation. Use `--help` for options and examples.
 
 ```powershell
 fancy-tool --help                  # group index
 fancy-tool video transcode -help   # options and examples for one command
-fancy-tool aes keygen --key-length 256 --key-type hex
-fancy-tool file encrypt -i D:\music\a.flac --key-file D:\keys\a.json --out-dir D:\out
+fancy-tool file keygen --key-length 256 --key-type hex -o key-iv.json
+fancy-tool file encrypt -i report.pdf --key-file key-iv.json --out-dir out
 ```
 
 Progress goes to stderr and results to stdout, `--json` emits machine-readable output, and `-lang zh|en` switches the help language. Batch semantics (repeatable `-i`, `--out-dir`, per-file failure detail) match the GUI, and `file keygen` writes key files both sides can use.
 
-After installing the MSIX or the Inno Setup package, `fancy-tool` resolves directly: the MSIX registers an app execution alias, the installer appends the `cli` folder to the current user's PATH. On first launch the GUI asks whether to write the usage into `%USERPROFILE%\.qoder-cn\skills\fancy-tool\SKILL.md` and the user-level `AGENTS.md` (a managed block only, existing content untouched); `fancy-tool skill install | print | uninstall` refreshes or removes it later. See the [CLI and skill install record](FancyTool/docs/adr/0021-cli-project-core-extraction-and-skill-install.md).
+MSIX registers a `fancy-tool.exe` alias. The Inno installer adds the `cli` directory to the current user’s PATH. On first launch you can skip setup or install skills for Claude Code, Cursor, Gemini CLI, Codex, GitHub Copilot CLI and Qoder. The optional extra or `--agents-md` updates only the managed section in `~/.qoder-cn/AGENTS.md`. To select one client, use `fancy-tool skill install --agent codex`. See the [CLI verification report](FancyTool/docs/cli-review-2026-12-26.md).
 
 ## 📊 Feature Matrix
 
 | Category | Tool | Description | Algorithm / Implementation | Main Dependency |
 | :--- | :--- | :--- | :--- | :--- |
 | Comms | Serial Port Debug | COM port send/receive | `System.IO.Ports` | System.IO.Ports |
-| Comms | TCP Server | TCP server debug + link test (TCP bandwidth) | `TcpListener` / `Socket` | .NET BCL |
+| Comms | TCP | Server, client and throughput testing | `TcpListener` / `Socket` | .NET BCL |
 | Comms | UDP Communication | UDP send/receive + link test (bandwidth & packet loss) | `UdpClient` | .NET BCL |
-| Symmetric | DES | DES cipher | DES | BouncyCastle.Cryptography |
-| Symmetric | AES | AES cipher | AES | BouncyCastle.Cryptography |
+| Symmetric | DES | DES cipher | DES | .NET System.Security.Cryptography |
+| Symmetric | AES | AES cipher | AES | .NET System.Security.Cryptography |
 | Symmetric | SM4 | SM4 national cipher | SM4 | BouncyCastle.Cryptography |
-| Asymmetric | RSA | RSA cipher | RSA | BouncyCastle.Cryptography |
+| Asymmetric | RSA | RSA cipher | RSA | .NET System.Security.Cryptography |
 | Asymmetric | SM2 | SM2 national cipher | SM2 | BouncyCastle.Cryptography |
-| Hash | MD5 | MD5 digest | MD5 | BouncyCastle.Cryptography |
-| Hash | SHA | SHA-1/256/384/512 | SHA family | BouncyCastle.Cryptography |
+| Hash | MD5 | MD5 digest | MD5 | .NET System.Security.Cryptography |
+| Hash | SHA | SHA-1/256/384/512 | SHA family | .NET System.Security.Cryptography |
 | Hash | SM3 | SM3 national digest | SM3 | BouncyCastle.Cryptography |
 | Encoding | Base64 | Text encode/decode | Base64 | .NET BCL |
 | File | Folder Compare | Diff two directories | SHA-256 hash / music title | .NET BCL / ATL |
-| File | File Encryption | Batch file encrypt / decrypt | AES / SM4 (extensible) | BouncyCastle.Cryptography |
-| Image | Image → Base64 | Image → Base64 | Stream encoding | .NET BCL |
-| Image | Image Convert | Batch image format conversion (jpg / png / bmp / webp / tiff / dds / jxl / heic / ico) | SKBitmap decode + multi-format encode + multi-size ICO packing | SkiaSharp |
+| File | Batch encryption | Encrypt and decrypt files | Streaming AES | .NET BCL |
+| Image | Image ↔ Base64 | Conversion and preview | PNG and Base64 | .NET BCL / SkiaSharp |
+| Image | Image conversion | Multiple formats and downscaling | Decode, resize, encode | SkiaSharp / FFmpeg / Windows HEIC |
 | Image | Image Super-Resolution | AI image upscaling (2× / 4×, GPU accelerated) | RealESRGAN / ClearReality and more (ONNX inference) | ONNX Runtime / Windows ML |
 | Media | Video Transcode | Batch video transcoding, concatenation (reorder + per-clip loop counts) & GIF export with HDR output, AI super-resolution and frame interpolation | FFmpeg filter graph + GPU-resident pipeline (NVDEC/NVENC) + SR/interpolation models | FFmpeg.AutoGen / ONNX Runtime |
 | Media | Audio Transcode | Batch audio conversion with DSP upsampling (up to 192 kHz) | FFmpeg encoding + managed DSP upsampler | FFmpeg.AutoGen |
-| Command line | `fancy-tool` | CLI for every GUI capability (19 groups / 58 commands, per-command `-help`), callable after install via the MSIX alias or installer PATH, usage writable into a local skill / `AGENTS.md` | Reuses the `FancyTool.Core` services | .NET BCL / FFmpeg.AutoGen / ONNX Runtime |
+| CLI | `fancy-tool` | 18 groups and 56 commands | `FancyTool.Core` | .NET BCL / FFmpeg / Windows ML or ONNX Runtime |
 
 ## 🖼️ Screenshots
+
+These screenshots show an earlier build. See the [desktop verification report](FancyTool/docs/fancy-review-2026-12-26.md) for current Home, batch and communication checks.
 
 <img src="FancyTool/docs/img/en/1.png" width="50%"><img src="FancyTool/docs/img/en/2.png" width="50%">
 <img src="FancyTool/docs/img/en/3.png" width="50%"><img src="FancyTool/docs/img/en/4.png" width="50%">
@@ -157,26 +161,26 @@ After installing the MSIX or the Inno Setup package, `fancy-tool` resolves direc
 - **MVVM**: `CommunityToolkit.Mvvm` with `[ObservableProperty]` / `[RelayCommand]` source generation
 - **Dependency Injection**: `Microsoft.Extensions.DependencyInjection` container wires up services, ViewModels and algorithms (`AddSingleton` / `AddTransient` / `AddKeyedSingleton`) in `App.axaml.cs`
 - **Navigation**: `NavigationFactory` implements `IFANavigationPageFactory`; `FAFrame.NavigateFromObject` jumps between pages; `IViewLifecycle` hooks fire on entry / exit
-- **State Persistence**: `IViewStateService` serializes per-tool page state; `AppPreferences` persists theme, animations, shadows, notification placement, etc.; `ApplicationHostService` calls `LoadState` / `LoadViewStates` on launch and `SaveState` on exit
-- **Logging**: `Serilog` 4 + `Serilog.Extensions.Logging` bridging `Microsoft.Extensions.Logging`; daily-rolling output to `{AppBaseDirectory}\logs\tool-.log`, capped at 50 MB per file, 30 days retained
-- **Stability**: `Program.cs` registers `AppDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException`; startup failures surface through `MessageBoxW`
-- **Publishing**: Self-contained NativeAOT publishing (`csproj` defaults `PublishAot=true`; the bundled FFmpeg shared libraries bind through static P/Invoke and are AOT-compatible); the MSIX packaging path uses managed publishing (`FancyToolMsixBuild=true` forces `PublishAot=false` because the entry project needs a regular apphost); the CLI is always managed self-contained and lands in a `cli` subfolder of the publish output, carried into MSIX through a second Application plus an app execution alias and into the Inno Setup package through the user PATH; `FolderProfile.pubxml` provides `SelfContained` + `PublishSingleFile` folder publishing; two PowerShell scripts in the `FancyTool` folder act as entry points — `publish-win.ps1` (Windows x64 self-contained NativeAOT publish, then the CLI; `-SkipCli` omits it) and `publish-linux-deb.ps1` (`.deb` packaging backed by the `Packaging.Targets` `CreateDeb` MSBuild target, CLI not packaged yet); both wrap `dotnet` subprocess calls
+- `IViewStateService` restores pages on demand. On exit, `ApplicationHostService` captures open tools and preserves settings for pages you did not visit.
+- `Serilog` uses the `Microsoft.Extensions.Logging` bridge and writes to the `logs` subdirectory of the application data folder.
+- `Program.cs` returns a nonzero exit code for startup errors and can show a native error dialog on Windows.
+- Standalone Windows builds default to self-contained NativeAOT. MSIX uses a managed app host with `FancyToolMsixBuild=true`. The self-contained managed CLI lives in the Windows `cli` subdirectory and ships separately on Linux.
 
 ## 🛠️ Build
 
 ### Prerequisites
 
 - [.NET 11 SDK](https://dotnet.microsoft.com/) (no `global.json` is shipped; the highest installed SDK is used by default — pin 11.0.100 explicitly on CI)
-- Windows 10 19041 or later
+- Windows 10 build 19041 or later is recommended. Inno and MSIX packages declare build 18362 as the minimum.
 - Linux x64 (e.g. Ubuntu 22.04+; `.deb` runtime dependencies required)
 - Visual Studio 2026 recommended
 
 ### Build from Source
 
-A PowerShell build script ships in the `FancyTool` folder. It defaults to `Release` / `win-x64`, with NativeAOT enabled by the `csproj` default:
+Run these commands from the repository root. Fetch and verify the FFmpeg libraries first. A missing dependency triggers build error `FT1001`. Use `-Platform all` to prepare both platforms.
 
 ```powershell
-# Windows PowerShell 5.1+ or PowerShell 7+
+pwsh -File ./FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform win
 pwsh -File .\FancyTool\publish-win.ps1
 ```
 
@@ -190,14 +194,14 @@ pwsh -File .\FancyTool\publish-win.ps1 -Configuration Debug -Output .\out\debug
 pwsh -File .\FancyTool\publish-win.ps1 -SkipCli
 ```
 
-Output is placed at `bin\Release\net11.0-windows10.0.19041.0\win-x64\publish\win-x64\`. Launch `FancyToolAva.exe` to start the app. The CLI publish follows the same configuration; with `-Output` it lands next to the GUI as `cli\fancy-tool.exe`, and the MSIX target always publishes it to `$(PublishDir)cli`.
+The default Windows release directory is `FancyTool/bin/Release/net11.0-windows10.0.19041.0/win-x64/publish`. Run `FancyToolAva.exe` or `cli/fancy-tool.exe`. Use `-Output` to set the publish directory and `-ArtifactsPath` to isolate build artifacts.
 
 ### Debug Run
 
 For quick iteration outside the script, use the dotnet CLI directly:
 
 ```bash
-dotnet run -c Debug
+dotnet run --project FancyTool/FancyToolAva.csproj -c Debug
 
 # the command-line build
 dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video\sample.mkv
@@ -205,11 +209,15 @@ dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video
 
 ### Cross-Platform Distribution
 
-- Linux x64 `.deb` package: run `pwsh -File .\publish-linux-deb.ps1` from the `FancyTool` folder; output lands in `FancyTool\dist\`. The script does not override `PublishAot`, so cross-OS AOT requires the target toolchain — pass `-p:PublishAot=false` for a managed self-contained build. The `.deb` does not carry the CLI yet
+- For Linux x64 run `pwsh -File FancyTool/Libraries/FFmpeg/fetch-ffmpeg.ps1 -Platform linux`, then `pwsh -File FancyTool/publish-linux-deb.ps1`. NativeAOT is the default on Linux. Pass `-Managed` when building on Windows. The `.deb` contains the desktop app only. For distribution, set `-Maintainer` or `FANCYTOOL_DEB_MAINTAINER` to `Name <email>`. Local builds without a contact retain the sample address and show a warning.
 - Windows MSIX package: packaged through the `FancyToolAva.Msix` project (`FancyToolMsixBuild=true` uses the dedicated `bin/msix` / `obj/msix` output); the icon resampling script lives at `FancyToolAva.Msix/generate-msix-icons.ps1`. The manifest's second Application registers `cli\fancy-tool.exe` as the app execution alias `fancy-tool.exe`, so the command resolves on PATH after install. See [ADR 0009](FancyTool/docs/adr/0009-msix-entry-point-output-metadata.md) and [ADR 0021](FancyTool/docs/adr/0021-cli-project-core-extraction-and-skill-install.md)
-- Any-RID self-contained publish: `dotnet publish -c Release -r <RID> -p:PublishSelfContained=true` (or via `Properties\PublishProfiles\FolderProfile.pubxml`: `dotnet publish -c Release -p:PublishProfile=FolderProfile`)
+- To publish the Linux CLI separately, run `dotnet publish FancyTool/FancyTool.Cli -c Release -r linux-x64 --self-contained true`.
 
-> ⚠️ **Note**: The Linux version has not been fully verified and may have compatibility issues.
+> Managed Linux cross-packaging and package contents were checked. Native publishing, installation and desktop execution still require a Linux machine. See [package verification](FancyTool/docs/packaging-review-2026-12-26.md).
+
+### Regression tests
+
+From the repository root, run `pwsh -File FancyTool/_tools/DesktopSmokeTest/Test-Resources.ps1 -CheckChanges` to check translations and line endings in changed files. The [verification index](FancyTool/docs/fancy-review-2026-12-26.md) covers the desktop, native publishing, communications, media and CLI suites.
 
 ## 💖 Dependencies & Credits
 
@@ -227,7 +235,7 @@ dotnet run --project FancyTool/FancyTool.Cli -c Debug -- video probe -i D:\video
 | [Serilog](https://serilog.net/) | Structured logging | Apache-2.0 |
 | [Serilog.Extensions.Logging](https://github.com/serilog/serilog-extensions-logging) | Serilog ↔ MEL bridge | Apache-2.0 |
 | [Serilog.Sinks.File](https://github.com/serilog/serilog-sinks-file) | File log sink | Apache-2.0 |
-| [BouncyCastle.Cryptography](https://www.bouncycastle.org/csharp/) | Ciphers (AES / DES / RSA / SM2 / SM3 / SM4 / SHA / MD5) | MIT |
+| [BouncyCastle.Cryptography](https://www.bouncycastle.org/csharp/) | SM2, SM3 and SM4 | MIT |
 | [z440.atl.core](https://github.com/Zeugma440/atldotnet) | Audio metadata (music title extraction) | MIT |
 | [System.IO.Ports](https://learn.microsoft.com/dotnet/api/system.io.ports) | Serial port communication | MIT |
 | [Lang.Avalonia](https://github.com/avaloniaui/avalonia) | i18n runtime (`I18nManager` / `lan:I18n`) | MIT |
@@ -254,11 +262,11 @@ GPLv3 corresponding source: FFmpeg source ([commit 5cb9fcd211](https://github.co
 
 Application data is stored at:
 
-- **Preferences & logs**: `%LocalAppData%\FancyTool\` (under MSIX the system transparently redirects this to the package's LocalCache; on Linux the equivalent is `~/.local/share/fancy-tool/`)
-- **Log subdirectory**: `logs\`, daily rolling, ≤ 50 MB per file, 30 days retained
-- **Per-tool page state**: serialized by `IViewStateService` on exit and restored on launch
-- **App preferences** : managed by `AppPreferences`
-- **Model directory**: Settings → Model Management chooses the shared model root (applies after restart, with open-folder and restore-default actions). Image super-resolution models **download automatically from HuggingFace in the background on first launch** (via `hf-mirror.com` first, falling back to the official source) and remain for offline use. RIFE interpolation models (`Interpolation` subfolder) download on demand with pinned revisions and SHA-256 verification. Video super-resolution models (`VideoSr` subfolder) ship with the app and can be verified offline.
+- Windows uses `%LocalAppData%\FancyTool\`. MSIX redirects this to the package’s LocalCache. Linux uses `fancy-tool` under `SpecialFolder.ApplicationData`, typically `~/.config/fancy-tool/`. Set `FANCYTOOL_DATA_DIRECTORY` for an isolated data directory.
+- Files in `logs` roll daily and at a 50 MiB threshold, with up to 30 files retained.
+- `preferences.json` stores app preferences and `view-states.json` stores tool settings. Fresh installations omit text tool inputs, keys and outgoing messages. Existing saved inputs retain their previous behavior. Enabling retention saves plain text locally. Disabling it clears saved inputs. Always export file encryption keys and IVs separately.
+- If two windows change settings, an older snapshot cannot overwrite a newer save. Continue editing in the window that made the latest save.
+- Choose a model directory in Settings. Migration checks the manifest and SHA-256 digest, preserves unrelated files and applies the change after saving. Image upscaling downloads the selected model on first use. RIFE models download on demand under `Interpolation`. Bundled video upscalers can be verified and installed offline under `VideoSr`.
   - Power users can override the mirror by setting the `HF_ENDPOINT` environment variable.
   - If you used an older build that stored `preferences.json` next to the executable, it is migrated to `%LocalAppData%\FancyTool\` on first launch.
 

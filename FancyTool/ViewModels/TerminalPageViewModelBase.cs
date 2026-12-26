@@ -9,12 +9,30 @@ using Lang.Avalonia;
 
 namespace FancyToolAva.ViewModels
 {
+    /// <summary>三种通信页面复用同一套日志与发送控件，所有值均来自当前页面和当前会话。</summary>
+    public interface ITerminalWorkspace
+    {
+        TerminalSessionViewModelBase? CurrentSession { get; }
+        LogBuffer? DisplayedLog { get; }
+        bool IsMergedLog { get; set; }
+        bool FollowLog { get; set; }
+        string ScrollActionText { get; }
+        int BufferUsageCount { get; }
+        int BufferUsageMax { get; }
+        string BufferEvictedText { get; }
+        bool SendToAll { get; set; }
+        IRelayCommand ToggleScrollCommand { get; }
+        IRelayCommand ClearLogCommand { get; }
+        IAsyncRelayCommand SaveLogCommand { get; }
+        IAsyncRelayCommand SendCommand { get; }
+    }
+
     /// <summary>
     /// 终端类调试页面的公共部分：会话集合、会话选择下拉、合并日志、聚合状态和页面级命令。
     /// 页面一次只显示一路；切换只改变显示对象，其它会话的收发与定时发送不受影响。
     /// </summary>
     /// <typeparam name="TSession">页面管理的会话类型。</typeparam>
-    public abstract partial class TerminalPageViewModelBase<TSession> : ViewModelBase
+    public abstract partial class TerminalPageViewModelBase<TSession> : ViewModelBase, ITerminalWorkspace, IShutdownParticipant, IDisposable
         where TSession : TerminalSessionViewModelBase
     {
         private const int MergedLogMaxLines = 20_000;
@@ -22,12 +40,19 @@ namespace FancyToolAva.ViewModels
 
         private readonly TerminalTicker _ticker;
         private readonly Dictionary<TSession, SessionChoiceItem> _choiceBySession = [];
+        private readonly HashSet<string> _sessionIds = new(StringComparer.Ordinal);
+        private readonly TerminalOperations _operations = new();
+        private readonly CancellationTokenSource _shutdown = new();
+        private Task? _stopTask;
+        private bool _disposed;
         private bool _suppressChoice;
         private SessionChoiceItem? _selectedChoice;
         private TSession? _currentSession;
         private bool _sendToAll;
         private bool _isMergedLog;
         private bool _canCloseCached = true;
+
+        protected bool IsStopping => _disposed || _shutdown.IsCancellationRequested;
 
         protected readonly INotificationService _notificationService;
         protected readonly IFileDialogService _fileDialogService;
@@ -40,6 +65,7 @@ namespace FancyToolAva.ViewModels
             _fileDialogService = fileDialogService;
 
             MergedLog.MaxLines = MergedLogMaxLines;
+            MergedLog.PropertyChanged += OnLogPropertyChanged;
 
             _ticker.FastTick += FlushAllSessions;
             _ticker.SlowTick += TickSessions;
@@ -70,15 +96,18 @@ namespace FancyToolAva.ViewModels
 
         public LogBuffer MergedLog { get; } = new(autoFlush: false);
 
+        TerminalSessionViewModelBase? ITerminalWorkspace.CurrentSession => CurrentSession;
+
         public TSession? CurrentSession
         {
             get => _currentSession;
             protected set
             {
                 if (ReferenceEquals(_currentSession, value)) return;
-                _currentSession?.SetActive(false);
                 _currentSession = value;
-                _currentSession?.SetActive(true);
+                // 会话数量与选中项变化都会改变后台日志配额。恢复多路存档时只在最终选择时分配一次。
+                foreach (var session in Sessions)
+                    session.SetActive(ReferenceEquals(session, value), Sessions.Count - 1);
                 _currentSession?.MarkRead();
                 OnPropertyChanged();
                 OnPropertyChanged(string.Empty);
@@ -92,7 +121,7 @@ namespace FancyToolAva.ViewModels
             get => _selectedChoice;
             set
             {
-                if (_suppressChoice) return;
+                if (IsStopping || _suppressChoice) return;
 
                 if (value is null)
                 {
@@ -121,7 +150,7 @@ namespace FancyToolAva.ViewModels
         private void AddSessionFromChoice(SessionChoiceItem choice)
         {
             // 推迟期间已切到别的会话则放弃新建。
-            if (!ReferenceEquals(_selectedChoice, choice)) return;
+            if (IsStopping || !ReferenceEquals(_selectedChoice, choice)) return;
 
             var created = CreateSession(choice.AddPayload);
             SyncChoiceItems();
@@ -139,7 +168,7 @@ namespace FancyToolAva.ViewModels
             {
                 if (SetProperty(ref _sendToAll, value))
                 {
-                    OnPropertyChanged(nameof(CanSend));
+                    NotifySendCommand();
                 }
             }
         }
@@ -150,9 +179,19 @@ namespace FancyToolAva.ViewModels
 
         public bool IsAnyActive => Sessions.Any(s => s.IsActive);
 
-        public bool CanSend => SendToAll ? IsAnyActive : CurrentSession?.IsActive == true;
+        public bool HasSessionsToStop => Sessions.Any(static session => session.IsStartingOrActive);
 
-        public bool CanCloseSession => Sessions.Count > 1;
+        public bool CanSend => !IsStopping && (SendToAll
+            ? Sessions.Any(static session => session.IsActive && session.HasPayload)
+            : CurrentSession is { IsActive: true, HasPayload: true });
+
+        private void NotifySendCommand()
+        {
+            OnPropertyChanged(nameof(CanSend));
+            SendCommand.NotifyCanExecuteChanged();
+        }
+
+        public bool CanCloseSession => !IsStopping && Sessions.Count > 1;
 
         public bool IsMergedLog
         {
@@ -160,35 +199,59 @@ namespace FancyToolAva.ViewModels
             set
             {
                 if (!SetProperty(ref _isMergedLog, value)) return;
+                OnPropertyChanged(nameof(DisplayedLog));
                 OnPropertyChanged(nameof(BufferUsageCount));
                 OnPropertyChanged(nameof(BufferUsageMax));
+                OnPropertyChanged(nameof(BufferEvictedText));
             }
         }
 
-        public int BufferUsageCount => _isMergedLog ? MergedLog.Count : CurrentSession?.Log.Count ?? 0;
+        public bool FollowLog
+        {
+            get;
+            set
+            {
+                if (SetProperty(ref field, value)) OnPropertyChanged(nameof(ScrollActionText));
+            }
+        } = true;
 
-        public int BufferUsageMax => _isMergedLog ? MergedLog.MaxLines : CurrentSession?.Log.MaxLines ?? 0;
+        public string ScrollActionText => LocalizationRegistry.Get(
+            FollowLog ? "Session.Button_PauseScroll" : "Session.Button_ResumeScroll");
+
+        [RelayCommand]
+        private void ToggleScroll() => FollowLog = !FollowLog;
+
+        public LogBuffer? DisplayedLog => _isMergedLog ? MergedLog : CurrentSession?.Log;
+
+        public int BufferUsageCount => DisplayedLog?.Count ?? 0;
+
+        public int BufferUsageMax => DisplayedLog?.MaxLines ?? 0;
+
+        public string BufferEvictedText => DisplayedLog is { EvictedRows: > 0 } log
+            ? " · " + LocalizationRegistry.Get("Session.Label_EvictedRows", log.EvictedRows)
+            : string.Empty;
 
         /// <summary>把会话加入页面：订阅它的状态与日志，按需切换为当前会话。</summary>
         protected void RegisterSession(TSession session, bool select = true)
         {
+            session.RegisterUniqueId(_sessionIds);
             session.Faulted += OnSessionFaulted;
             session.PropertyChanged += OnSessionPropertyChanged;
             session.LogSink = OnSessionLog;
+            session.Log.PropertyChanged += OnLogPropertyChanged;
             Sessions.Add(session);
-            if (select)
-            {
-                CurrentSession = session;
-            }
-            RefreshAggregate();
+            // 批量恢复时只在最后一次性选中并刷新，避免每加入一路就遍历所有会话。
+            if (select) CurrentSession = session;
         }
 
         /// <summary>解绑会话的事件并停止它的后台任务，供 <see cref="RemoveSession"/> 使用。</summary>
         protected void DetachSession(TSession session)
         {
+            _sessionIds.Remove(session.Id);
             session.PropertyChanged -= OnSessionPropertyChanged;
             session.Faulted -= OnSessionFaulted;
-            session.Shutdown();
+            session.Log.PropertyChanged -= OnLogPropertyChanged;
+            _ = _operations.Track(session.StopAsync());
         }
 
         /// <summary>
@@ -208,13 +271,13 @@ namespace FancyToolAva.ViewModels
                     _choiceBySession.Remove(pair.Key);
                 }
 
+                int addIndex = IndexOfFirstAddItem();
                 foreach (var session in Sessions)
                 {
                     if (_choiceBySession.ContainsKey(session)) continue;
                     var item = SessionChoiceItem.ForSession(session);
                     _choiceBySession[session] = item;
-                    int addIndex = IndexOfFirstAddItem();
-                    if (addIndex >= 0) Choices.Insert(addIndex, item);
+                    if (addIndex >= 0) Choices.Insert(addIndex++, item);
                     else Choices.Add(item);
                 }
 
@@ -257,7 +320,10 @@ namespace FancyToolAva.ViewModels
             // 集合刚变更过时，ComboBox 可能在本帧稍后才把 SelectedItem 复位；
             // 再推一次（含下一帧）保证收起框落在当前会话上。
             OnPropertyChanged(nameof(SelectedChoice));
-            Dispatcher.UIThread.Post(() => OnPropertyChanged(nameof(SelectedChoice)));
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsStopping) OnPropertyChanged(nameof(SelectedChoice));
+            });
         }
 
         private void ReassertSelection()
@@ -267,7 +333,10 @@ namespace FancyToolAva.ViewModels
 
             _selectedChoice = item;
             OnPropertyChanged(nameof(SelectedChoice));
-            Dispatcher.UIThread.Post(() => OnPropertyChanged(nameof(SelectedChoice)));
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsStopping) OnPropertyChanged(nameof(SelectedChoice));
+            });
         }
 
         protected void RefreshAggregate()
@@ -282,18 +351,21 @@ namespace FancyToolAva.ViewModels
             OnPropertyChanged(nameof(TotalSessions));
             OnPropertyChanged(nameof(ActiveCount));
             OnPropertyChanged(nameof(IsAnyActive));
-            OnPropertyChanged(nameof(CanSend));
+            OnPropertyChanged(nameof(HasSessionsToStop));
+            NotifySendCommand();
             OnPropertyChanged(nameof(AggregateText));
         }
 
         private void FlushAllSessions()
         {
+            // 后台列表不直接渲染，每帧共享刷新预算。选中后立即恢复前台刷新速度。
+            int inactiveBatch = Math.Clamp(1024 / Math.Max(1, Sessions.Count - 1), 1, 512);
             foreach (var session in Sessions)
             {
                 session.FlushCounters();
-                session.FlushLog();
+                session.FlushLog(inactiveBatch);
             }
-            MergedLog.Flush();
+            MergedLog.FlushBatch();
         }
 
         private void TickSessions()
@@ -302,14 +374,29 @@ namespace FancyToolAva.ViewModels
             {
                 session.UpdateElapsed();
             }
-            RefreshAggregate();
+        }
+
+        private void OnLogPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (!ReferenceEquals(sender, DisplayedLog)) return;
+            if (e.PropertyName == nameof(LogBuffer.Count)) OnPropertyChanged(nameof(BufferUsageCount));
+            if (e.PropertyName == nameof(LogBuffer.EvictedRows)) OnPropertyChanged(nameof(BufferEvictedText));
         }
 
         private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName is nameof(TerminalSessionViewModelBase.IsActive) or nameof(TerminalSessionViewModelBase.ConnectionStatus))
+            if (e.PropertyName == nameof(TerminalSessionViewModelBase.IsActive))
             {
                 RefreshAggregate();
+            }
+            else if (e.PropertyName == nameof(TerminalSessionViewModelBase.IsStartingOrActive))
+            {
+                OnPropertyChanged(nameof(HasSessionsToStop));
+            }
+            else if (e.PropertyName == nameof(TerminalSessionViewModelBase.HasPayload)
+                && (SendToAll || ReferenceEquals(sender, CurrentSession)))
+            {
+                NotifySendCommand();
             }
         }
 
@@ -328,6 +415,7 @@ namespace FancyToolAva.ViewModels
 
         private void PublishFault(bool isCurrent, string message)
         {
+            if (IsStopping) return;
             RefreshAggregate();
             if (isCurrent)
             {
@@ -343,6 +431,8 @@ namespace FancyToolAva.ViewModels
         private void OnCultureChanged(object? sender, EventArgs e)
         {
             OnPropertyChanged(nameof(AggregateText));
+            OnPropertyChanged(nameof(BufferEvictedText));
+            OnPropertyChanged(nameof(ScrollActionText));
             foreach (var session in Sessions)
             {
                 session.RefreshCulture();
@@ -367,9 +457,11 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private async Task SaveLog()
         {
+            if (IsStopping) return;
             if (_isMergedLog)
             {
-                await LogFileHelper.SaveAsync(MergedLog, _fileDialogService, _notificationService, MergedLogKeyPrefix);
+                await _operations.Track(LogFileHelper.SaveAsync(
+                    MergedLog, _fileDialogService, _notificationService, MergedLogKeyPrefix, _shutdown.Token));
                 return;
             }
             await SaveCurrentSessionLogAsync();
@@ -397,22 +489,61 @@ namespace FancyToolAva.ViewModels
             SelectChoice(CurrentSession, reassert: true);
         }
 
-        [RelayCommand]
+        [RelayCommand(CanExecute = nameof(CanSend))]
         private async Task Send()
         {
+            if (!CanSend) return;
             if (SendToAll)
             {
-                foreach (var session in Sessions.Where(s => s.IsActive).ToArray())
-                {
-                    await session.SendManualAsync().ConfigureAwait(false);
-                }
+                // 在同一轮 UI 调用中捕获各路发送参数；某一路出现背压时其余会话仍独立发出。
+                var active = Sessions.Where(static s => s.IsActive && s.HasPayload).ToArray();
+                await Task.WhenAll(active.Select(static s => s.SendManualAsync()));
                 return;
             }
 
             if (CurrentSession is { } current)
             {
-                await current.SendManualAsync().ConfigureAwait(false);
+                await current.SendManualAsync();
             }
+        }
+
+        protected virtual Task StopPageOperationsAsync() => Task.CompletedTask;
+
+        /// <summary>先阻止新工作并取消所有会话，再一起等待在途 I/O，包括已从列表移除的会话。</summary>
+        public Task StopAsync() => _stopTask ??= StopCoreAsync();
+
+        private Task StopCoreAsync()
+        {
+            _shutdown.Cancel();
+            _ticker.FastTick -= FlushAllSessions;
+            _ticker.SlowTick -= TickSessions;
+            I18nManager.Instance.CultureChanged -= OnCultureChanged;
+            MergedLog.PropertyChanged -= OnLogPropertyChanged;
+            foreach (var session in Sessions)
+                _ = _operations.Track(session.StopAsync());
+            _ = _operations.Track(StopPageOperationsAsync());
+            if (SaveLogCommand.ExecutionTask is { } saving) _ = _operations.Track(saving);
+            if (SendCommand.ExecutionTask is { } sending) _ = _operations.Track(sending);
+            RefreshAggregate();
+            return _operations.DrainAsync();
+        }
+
+        /// <summary>页面按单例运行。仅在容器退出时关闭，导航离开保留连接。</summary>
+        public virtual void Dispose()
+        {
+            if (_disposed) return;
+            _ = StopAsync();
+            _disposed = true;
+            _shutdown.Dispose();
+            foreach (var item in _choiceBySession.Values) item.Detach();
+            _choiceBySession.Clear();
+            foreach (var session in Sessions.ToArray())
+            {
+                try { RemoveSession(session); }
+                catch (Exception ex) { Serilog.Log.Warning(ex, "关闭通信会话失败 {SessionId}", session.Id); }
+            }
+            MergedLog.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }

@@ -89,6 +89,41 @@ internal static partial class Program
                 throw new InvalidOperationException($"audio samples: want ~{expected:F0} got {audio.Samples} @{audio.Rate}");
         });
 
+        RunExtra("concat silent first, audio later", () =>
+        {
+            string output = Out("concat-silent-first.mp4");
+            svc.ConcatTranscodeAsync([Seg(silent), Seg(sample)], output, O()).GetAwaiter().GetResult();
+            var timing = ReadTrackTimings(output);
+            if (Math.Abs(timing.AudioStart - 2) > 0.08 || Math.Abs(timing.AudioDuration - 2) > 0.08)
+                throw new InvalidOperationException($"late audio misplaced: {timing}");
+            AssertDuration(svc, output, 4000, 200);
+        });
+
+        RunExtra("concat all silent", () =>
+        {
+            string output = Out("concat-all-silent.mp4");
+            svc.ConcatTranscodeAsync([Seg(silent, loop: 2)], output, O()).GetAwaiter().GetResult();
+            Verify(output, VideoCodec.H264, AudioCodec.None);
+            AssertDuration(svc, output, 4000, 200);
+        });
+
+        RunExtra("concat rejects empty middle interval", () =>
+        {
+            string output = Out("concat-empty-interval.mp4");
+            File.WriteAllText(output, "keep");
+            try
+            {
+                svc.ConcatTranscodeAsync([Seg(sample), Seg(sample, start: 0.01, end: 0.02), Seg(sample)], output, O())
+                    .GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException)
+            {
+                if (File.ReadAllText(output) != "keep") throw new InvalidOperationException("lost original output");
+                return;
+            }
+            throw new InvalidOperationException("Empty segment was silently dropped");
+        });
+
         RunExtra("concat gif", () =>
         {
             string output = Out("concat.gif");

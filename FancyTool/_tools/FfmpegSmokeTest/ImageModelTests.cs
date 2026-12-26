@@ -38,6 +38,8 @@ internal static partial class Program
             using var http = new HttpClient(requests);
             using var sr = new SuperResolutionService(NullLogger<SuperResolutionService>.Instance,
                 new AppPreferences(), new ModelDownloadService(http, NullLogger<ModelDownloadService>.Instance));
+            Dispatcher.UIThread.RunJobs();
+            Check(requests.Files.IsEmpty && !sr.IsDownloading, "构造服务触发了未请求的下载");
             PumpUntil(() => sr.WarmupTask.IsCompleted);
             sr.WarmupTask.GetAwaiter().GetResult();
             string[] files = ["RealESRGAN_x4plus.onnx", "RealESRGAN_x4plus_anime.onnx",
@@ -71,7 +73,7 @@ internal static partial class Program
 
             var states = new ViewStateService(NullLogger<ViewStateService>.Instance);
             states.LoadAll();
-            var vm = new ImageConvertViewModel(new ImageConversionService(NullLogger<ImageConversionService>.Instance),
+            using var vm = new ImageConvertViewModel(new ImageConversionService(NullLogger<ImageConversionService>.Instance),
                 sr, new SettingsTestDialogs(), new ImageModelTestNotifications(), states);
             Check(vm.AvailableSuperResolutionModels[vm.SelectedSrModelIndex] == SuperResolutionModel.SpanClearRealityV1
                 && vm.SelectedSrScaleIndex == 1 && vm.IsSuperResolutionEnabled, "构造期间恢复旧选择失败。");
@@ -101,8 +103,8 @@ internal static partial class Program
             var scaleSelector = view.GetVisualDescendants().OfType<ComboBox>()
                 .Single(control => AutomationProperties.GetAutomationId(control) == "ImageSrScale");
             Check(modelSelector.ItemCount == 4 && scaleSelector.ItemCount == 2, "真实页面仍显示旧模型或倍率缺失。");
-            Check(vm.AvailableSrModelLabels.All(label => !label.StartsWith("ImageConvert.")
-                && !label.Contains("UltraSharp") && !label.Contains("LiveAction")), "模型文案未移除或资源键直出。");
+            Check(vm.AvailableSrModelLabels.All(option => !option.Label.StartsWith("ImageConvert.")
+                && !option.Label.Contains("UltraSharp") && !option.Label.Contains("LiveAction")), "模型文案未移除或资源键直出。");
             for (int index = 0; index < models.Length; index++)
             {
                 modelSelector.SelectedIndex = index;

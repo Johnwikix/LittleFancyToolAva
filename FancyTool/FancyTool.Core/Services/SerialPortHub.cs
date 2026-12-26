@@ -1,4 +1,3 @@
-using FancyToolAva.Models;
 using Microsoft.Extensions.Logging;
 
 namespace FancyToolAva.Services
@@ -35,28 +34,30 @@ namespace FancyToolAva.Services
 
         public ISerialPortService CreateSession()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            var session = new SerialPortSession(_loggerFactory.CreateLogger<SerialPortSession>());
             lock (_gate)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                var session = new SerialPortSession(_loggerFactory.CreateLogger<SerialPortSession>());
                 _sessions.Add(session);
+                return session;
             }
-            return session;
         }
 
         public void ReleaseSession(ISerialPortService session)
         {
             lock (_gate)
             {
-                _sessions.Remove(session);
+                if (!_sessions.Remove(session)) return;
             }
+            DisposeSession(session);
+        }
+
+        private void DisposeSession(ISerialPortService session)
+        {
             try
             {
-                session.Close();
-                if (session is IDisposable disposable)
-                {
-                    disposable.Dispose();
-                }
+                if (session is IDisposable disposable) disposable.Dispose();
+                else session.Close();
             }
             catch (Exception ex)
             {
@@ -71,55 +72,33 @@ namespace FancyToolAva.Services
             {
                 snapshot = _sessions.ToArray();
             }
-            foreach (var session in snapshot)
-            {
-                try
-                {
-                    session.Close();
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Disconnect serial session failed");
-                }
-            }
-            await Task.CompletedTask;
+            await Task.WhenAll(snapshot.Select(DisconnectOneAsync)).ConfigureAwait(false);
+        }
+
+        private async Task DisconnectOneAsync(ISerialPortService session)
+        {
+            try { await session.StopAsync().ConfigureAwait(false); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Disconnect serial session failed"); }
         }
 
         public void RaiseStatus(string message)
         {
-            foreach (var session in Sessions)
-            {
-                // 会话自身会通过 StatusChanged 广播，这里仅保持接口可扩展。
-                _ = session;
-            }
             _logger.LogDebug("Serial hub status: {Message}", message);
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-
             ISerialPortService[] snapshot;
             lock (_gate)
             {
+                if (_disposed) return;
+                _disposed = true;
                 snapshot = _sessions.ToArray();
                 _sessions.Clear();
             }
             foreach (var session in snapshot)
             {
-                try
-                {
-                    session.Close();
-                    if (session is IDisposable disposable)
-                    {
-                        disposable.Dispose();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Dispose serial session failed");
-                }
+                DisposeSession(session);
             }
             _logger.LogInformation("SerialPortHub disposed ({Count} sessions)", snapshot.Length);
         }

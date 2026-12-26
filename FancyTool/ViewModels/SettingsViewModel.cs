@@ -9,11 +9,15 @@ using FancyToolAva.Services;
 
 namespace FancyToolAva.ViewModels
 {
-    public partial class SettingsViewModel : ViewModelBase
+    public partial class SettingsViewModel : ViewModelBase, IShutdownParticipant, IDisposable
     {
         private readonly AppObserveModel _app;
         private readonly IFileDialogService _fileDialogService;
         private readonly FileService _fileService;
+        private AppPreferences _preferences;
+        private readonly INotificationService? _notifications;
+        private readonly ApplicationHostService? _host;
+        private Task _forgetInputs = Task.CompletedTask;
 
         public AppObserveModel App => _app;
 
@@ -37,6 +41,61 @@ namespace FancyToolAva.ViewModels
         public string GroupLanguage => LocalizationStrings.Current["Settings.Group_Language"];
         public string LabelLanguage => LocalizationStrings.Current["Settings.Label_Language"];
         public string CaptionLanguage => LocalizationStrings.Current["Settings.Caption_Language"];
+        public string LabelRememberInputs => LocalizationStrings.Current["Settings.Label_RememberInputs"];
+        public string CaptionRememberInputs => LocalizationStrings.Current["Settings.Caption_RememberInputs"];
+        public bool RememberInputs
+        {
+            get => App.Preferences.RememberToolInputs == true;
+            set
+            {
+                if (!CanModifyStorageSettings || value == RememberInputs) return;
+                App.Preferences.RememberToolInputs = value;
+                OnPropertyChanged();
+                if (!value && _host != null) _forgetInputs = ForgetInputsAsync(_host);
+            }
+        }
+
+        public bool CanModifyStorageSettings => !_stopping && !IsMovingModels && !IsForgettingInputs;
+        public bool IsForgettingInputs
+        {
+            get;
+            private set
+            {
+                if (!SetProperty(ref field, value)) return;
+                OnPropertyChanged(nameof(CanModifyStorageSettings));
+                PickModelsDirectoryCommand.NotifyCanExecuteChanged();
+                ResetModelsDirectoryCommand.NotifyCanExecuteChanged();
+            }
+        }
+
+        private async Task ForgetInputsAsync(ApplicationHostService host)
+        {
+            IsForgettingInputs = true;
+            try { await host.DisableInputRetentionAsync(); }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "清除已保存输入失败，退出时将重试");
+                if (!_stopping) _notifications?.ShowError(LocalizationRegistry.Get("Settings.Msg_ForgetFailed", AppPaths.DataDirectory));
+            }
+            finally { IsForgettingInputs = false; }
+        }
+
+        private bool _stopping;
+
+        public Task StopAsync()
+        {
+            // 目录切换开始后必须等校验、偏好落盘和原目录清理完成，不能停在迁移中间。
+            _stopping = true;
+            return Task.WhenAll(PickModelsDirectoryCommand.ExecutionTask ?? Task.CompletedTask,
+                ResetModelsDirectoryCommand.ExecutionTask ?? Task.CompletedTask, _forgetInputs);
+        }
+
+        public void Dispose()
+        {
+            _app.PropertyChanged -= OnAppPropertyChanged;
+            _preferences.PropertyChanged -= OnPreferencesPropertyChanged;
+        }
+
         public string GroupNetwork => LocalizationStrings.Current["Settings.Group_Network"];
         public string GroupImage => LocalizationStrings.Current["Settings.Group_Image"];
         public string GroupModels => LocalizationStrings.Current["Settings.Group_Models"];
@@ -46,13 +105,14 @@ namespace FancyToolAva.ViewModels
         public string ButtonOpenModelsDirectory => LocalizationStrings.Current["Settings.Button_OpenModelsDirectory"];
         public string ButtonResetModelsDirectory => LocalizationStrings.Current["Settings.Button_ResetModelsDirectory"];
         public string ModelsDirectory => AppPaths.ResolveModelsDirectory(App.Preferences.ModelStorageDirectory);
-        /// <summary>Gets whether model files are being verified and moved to a new folder.</summary>
+        /// <summary>迁移模型时不能同时改写偏好。</summary>
         public bool IsMovingModels
         {
             get;
             private set
             {
                 if (!SetProperty(ref field, value)) return;
+                OnPropertyChanged(nameof(CanModifyStorageSettings));
                 PickModelsDirectoryCommand.NotifyCanExecuteChanged();
                 ResetModelsDirectoryCommand.NotifyCanExecuteChanged();
             }
@@ -89,10 +149,13 @@ namespace FancyToolAva.ViewModels
         public bool CanCustomizeAcrylic =>
             CanUseBackdrop && App.Preferences.Backdrop == BackdropMode.CustomAcrylic;
 
-        private IReadOnlyList<string> _backdropOptions = [];
-        private BackdropMode[] _backdropModes = [];
+        private readonly BackdropMode[] _backdropModes = !OperatingSystem.IsWindows()
+            ? [BackdropMode.None]
+            : BackdropService.SupportsMica
+                ? [BackdropMode.Mica, BackdropMode.Acrylic, BackdropMode.CustomAcrylic, BackdropMode.Transparent, BackdropMode.None]
+                : [BackdropMode.Acrylic, BackdropMode.CustomAcrylic, BackdropMode.Transparent, BackdropMode.None];
 
-        public IReadOnlyList<string> BackdropOptions => _backdropOptions;
+        public IReadOnlyList<LocalizedOption> BackdropOptions { get; }
 
         public int BackdropOptionIndex
         {
@@ -103,14 +166,16 @@ namespace FancyToolAva.ViewModels
             }
             set
             {
-                if (value >= 0 && value < _backdropModes.Length)
+                if (CanUseBackdrop && value >= 0 && value < _backdropModes.Length)
                     App.Preferences.Backdrop = _backdropModes[value];
             }
         }
 
-        private IReadOnlyList<string> _tintOptions = [];
-
-        public IReadOnlyList<string> TintOptions => _tintOptions;
+        public IReadOnlyList<LocalizedOption> TintOptions { get; } =
+        [
+            new("Settings.Tint_FollowTheme"), new("Settings.Tint_Blue"), new("Settings.Tint_Purple"),
+            new("Settings.Tint_Green"), new("Settings.Tint_Orange"), new("Settings.Tint_Red")
+        ];
 
         public string LabelConnectionTimeout => LocalizationStrings.Current["Settings.Label_ConnectionTimeout"];
         public string CaptionConnectionTimeout => LocalizationStrings.Current["Settings.Caption_ConnectionTimeout"];
@@ -135,18 +200,39 @@ namespace FancyToolAva.ViewModels
         public LicenseViewModel License { get; }
 
         public SettingsViewModel(AppObserveModel app, IFileDialogService fileDialogService, FileService fileService,
-            LicenseViewModel license)
+            LicenseViewModel license, INotificationService? notifications = null, ApplicationHostService? host = null)
         {
+            BackdropOptions = _backdropModes.Select(mode => new LocalizedOption($"Settings.Backdrop_{mode}")).ToArray();
             License = license;
             _app = app;
             _fileDialogService = fileDialogService;
             _fileService = fileService;
-            _app.Preferences.PropertyChanged += OnPreferencesPropertyChanged;
+            _notifications = notifications;
+            _host = host;
+            _app.PropertyChanged += OnAppPropertyChanged;
+            _preferences = _app.Preferences;
+            _preferences.PropertyChanged += OnPreferencesPropertyChanged;
             var currentCulture = I18nManager.Instance.Culture?.Name ?? "en-US";
             SelectedLanguage = AvailableLanguages.FirstOrDefault(l => l.Culture == currentCulture)
                             ?? AvailableLanguages[0];
             RefreshBackdropOptions();
             RefreshSrTileOptions();
+        }
+
+        private void OnAppPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(AppObserveModel.Preferences)) return;
+            _preferences.PropertyChanged -= OnPreferencesPropertyChanged;
+            _preferences = _app.Preferences;
+            _preferences.PropertyChanged += OnPreferencesPropertyChanged;
+            OnPropertyChanged(nameof(ModelsDirectory));
+            OnPropertyChanged(nameof(RememberInputs));
+            OnPropertyChanged(nameof(BackdropOptionIndex));
+            OnPropertyChanged(nameof(CanCustomizeAcrylic));
+            OnPropertyChanged(nameof(SelectedSrTileSizeIndex));
+            ResetModelsDirectoryCommand.NotifyCanExecuteChanged();
+            SelectedLanguage = AvailableLanguages.FirstOrDefault(x => x.Culture == _preferences.Language)
+                ?? AvailableLanguages[0];
         }
 
         private void OnPreferencesPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -167,22 +253,9 @@ namespace FancyToolAva.ViewModels
 
         public void RefreshBackdropOptions()
         {
-            _backdropModes = BackdropService.SupportsMica
-                ? [BackdropMode.Mica, BackdropMode.Acrylic, BackdropMode.CustomAcrylic, BackdropMode.Transparent]
-                : [BackdropMode.Acrylic, BackdropMode.CustomAcrylic, BackdropMode.Transparent];
-            _backdropOptions = _backdropModes.Select(mode => LocalizationStrings.Current[$"Settings.Backdrop_{mode}"]).ToArray();
-            _tintOptions =
-            [
-                LocalizationStrings.Current["Settings.Tint_FollowTheme"],
-                LocalizationStrings.Current["Settings.Tint_Blue"],
-                LocalizationStrings.Current["Settings.Tint_Purple"],
-                LocalizationStrings.Current["Settings.Tint_Green"],
-                LocalizationStrings.Current["Settings.Tint_Orange"],
-                LocalizationStrings.Current["Settings.Tint_Red"]
-            ];
-            OnPropertyChanged(nameof(BackdropOptions));
-            OnPropertyChanged(nameof(BackdropOptionIndex));
-            OnPropertyChanged(nameof(TintOptions));
+            // 替换 ItemsSource 会清空选择。切换语言时只更新各个显示项。
+            foreach (var option in BackdropOptions) option.Refresh();
+            foreach (var option in TintOptions) option.Refresh();
             OnPropertyChanged(nameof(LabelBackdrop));
             OnPropertyChanged(nameof(CaptionBackdrop));
             OnPropertyChanged(nameof(LabelAcrylicTint));
@@ -201,7 +274,7 @@ namespace FancyToolAva.ViewModels
             OnPropertyChanged(nameof(SrTileQuality));
         }
 
-        private bool CanPickModelsDirectory() => !IsMovingModels;
+        private bool CanPickModelsDirectory() => CanModifyStorageSettings;
 
         [RelayCommand(CanExecute = nameof(CanPickModelsDirectory))]
         private async Task PickModelsDirectory()
@@ -209,12 +282,12 @@ namespace FancyToolAva.ViewModels
             try
             {
                 string? folder = await _fileDialogService.PickFolderAsync(LabelModelsDirectory);
-                if (folder != null) await SaveModelsDirectory(folder);
+                if (!_stopping && folder != null) await SaveModelsDirectory(folder);
             }
             catch (Exception ex) { ShowModelStorageError(ex); }
         }
 
-        private bool CanResetModelsDirectory() => !IsMovingModels && !string.IsNullOrEmpty(App.Preferences.ModelStorageDirectory);
+        private bool CanResetModelsDirectory() => CanModifyStorageSettings && !string.IsNullOrEmpty(App.Preferences.ModelStorageDirectory);
 
         [RelayCommand(CanExecute = nameof(CanResetModelsDirectory))]
         private async Task ResetModelsDirectory()
@@ -266,9 +339,16 @@ namespace FancyToolAva.ViewModels
         private void OpenLogFolder()
         {
             // 与 Program.cs 里 Serilog 的落盘目录保持一致；不存在则先建，避免打开失败
-            string dir = Path.Combine(AppPaths.DataDirectory, "logs");
-            Directory.CreateDirectory(dir);
-            _fileDialogService.OpenInExplorer(dir);
+            try
+            {
+                var dir = Directory.CreateDirectory(Path.Combine(AppPaths.DataDirectory, "logs"));
+                _fileDialogService.OpenInExplorer(dir.FullName);
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "无法打开日志目录");
+                _notifications?.ShowError(LocalizationRegistry.Get("Common.Msg_ExplorerFailed", ex.Message));
+            }
         }
 
         private void OnSelectedLanguageChanged(LanguageOption? value)
@@ -300,6 +380,8 @@ namespace FancyToolAva.ViewModels
             OnPropertyChanged(nameof(ThemeDark));
             RefreshBackdropOptions();
             OnPropertyChanged(nameof(GroupLanguage));
+            OnPropertyChanged(nameof(LabelRememberInputs));
+            OnPropertyChanged(nameof(CaptionRememberInputs));
             OnPropertyChanged(nameof(LabelLanguage));
             OnPropertyChanged(nameof(CaptionLanguage));
             OnPropertyChanged(nameof(GroupNetwork));

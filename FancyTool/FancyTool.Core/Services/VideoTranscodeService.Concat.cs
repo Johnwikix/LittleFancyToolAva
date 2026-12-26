@@ -1,3 +1,4 @@
+using FancyToolAva.Utils;
 using FancyToolAva.Models;
 using FFmpeg.AutoGen;
 using Microsoft.Extensions.Logging;
@@ -30,8 +31,6 @@ public sealed unsafe partial class VideoTranscodeService
         // 拼接是多段解码归一化到共享编码会话的管线，流复制与“逐段重编码统一参数”的语义冲突
         if (options.VideoCodec == VideoCodec.Copy || options.AudioCodec == AudioCodec.Copy)
             throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_CopyUnsupportedInConcat"));
-        foreach (var segment in segments)
-            if (!File.Exists(segment.FilePath)) throw new FileNotFoundException(segment.FilePath);
 
         return Task.Run(() =>
         {
@@ -46,7 +45,10 @@ public sealed unsafe partial class VideoTranscodeService
             for (int i = 0; i < segments.Count; i++)
             {
                 var segment = segments[i];
-                var src = ProbeInternal(segment.FilePath);
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(segment.FilePath)) throw new FileNotFoundException(segment.FilePath);
+                AtomicOutputFile.EnsureDifferentPaths(segment.FilePath, outputPath);
+                var src = ProbeInternal(segment.FilePath, ct);
                 if (!src.Probe.HasVideo)
                     throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_ConcatNoVideo", segment.FilePath));
                 long durationMs = src.Probe.DurationMs;
@@ -56,13 +58,14 @@ public sealed unsafe partial class VideoTranscodeService
                 double end = Math.Min(segment.TrimEndSeconds ?? duration, duration);
                 effectiveSec[i] = double.IsFinite(end) ? Math.Max(0, end - segment.TrimStartSeconds) : 0;
                 totalSec += effectiveSec[i] * Math.Clamp(segment.LoopCount, 1, ConcatMaxLoopCount);
-                // 编码器 time_base 取全段最高帧率：低帧率基准会让高帧率段的重标定 pts 重复（muxer 非单调 DTS）
+                // 标称帧率取全段最高帧率，实际时间戳按各段原始时钟换算。
                 maxFps = Math.Max(maxFps, src.Probe.Fps);
             }
             double referenceFps = maxFps > 0 ? maxFps : 30;
 
-            string tmpPath = BuildTmpPath(outputPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+            using var output = new AtomicOutputFile(outputPath);
+            string tmpPath = output.TemporaryPath;
 
             string encoderName = MapVideoEncoderName(options);
             bool twoPass = options.TwoPassEnabled
@@ -71,49 +74,29 @@ public sealed unsafe partial class VideoTranscodeService
                 && options.HardwareBackend == HardwareBackend.Software
                 && encoderName is "libx264" or "libx265";
 
-            try
+            if (twoPass)
             {
-                if (twoPass)
-                {
-                    string passLog = Path.Combine(Path.GetTempPath(), $"ffmpeg2pass_{Guid.NewGuid():N}");
-                    string pass1Out = Path.Combine(Path.GetTempPath(), $"fancytool-pass1-{Guid.NewGuid():N}{Path.GetExtension(outputPath)}");
-                    try
-                    {
-                        _logger.LogInformation("FFmpeg in-process concat 2-pass pass1: {Count} segments, encoder={Enc}", segments.Count, encoderName);
-                        using (var pass1 = new ConcatSession(this, probed, effectiveSec, pass1Out, options, pass: 1, passLog, totalSec, referenceFps,
-                            new ScaledProgress(progress, 0, 0.5), ct, preview, statistics)) pass1.Run();
-                        _logger.LogInformation("FFmpeg in-process concat 2-pass pass2 -> {Output}", outputPath);
-                        using (var pass2 = new ConcatSession(this, probed, effectiveSec, tmpPath, options, pass: 2, passLog, totalSec, referenceFps,
-                            new ScaledProgress(progress, 0.5, 0.5), ct, preview, statistics)) pass2.Run();
-                    }
-                    finally
-                    {
-                        TryDelete(pass1Out);
-                        TryDelete(passLog);
-                        TryDelete(passLog + "-0.log");
-                        TryDelete(passLog + ".temp");
-                        TryDelete(passLog + "-0.log.mbtree");
-                        TryDelete(passLog + "-0.log.tmp");
-                    }
-                }
-                else
-                {
-                    _logger.LogInformation("FFmpeg in-process concat: {Count} segments -> {Output} encoder={Enc} muxer={Fmt}",
-                        segments.Count, outputPath, encoderName, GetMuxerName(options.Container));
-                    using (var session = new ConcatSession(this, probed, effectiveSec, tmpPath, options, pass: 0, null, totalSec, referenceFps,
-                        progress, ct, preview, statistics)) session.Run();
-                }
+                using var files = new TwoPassFiles();
+                string passLog = files.Stats;
+                string pass1Out = files.Output;
+                _logger.LogInformation("FFmpeg in-process concat 2-pass pass1: {Count} segments, encoder={Enc}", segments.Count, encoderName);
+                using (var pass1 = new ConcatSession(this, probed, effectiveSec, pass1Out, options, pass: 1, passLog, totalSec, referenceFps,
+                    new ScaledProgress(progress, 0, 0.5), ct, preview, statistics)) pass1.Run();
+                _logger.LogInformation("FFmpeg in-process concat 2-pass pass2 -> {Output}", outputPath);
+                using (var pass2 = new ConcatSession(this, probed, effectiveSec, tmpPath, options, pass: 2, passLog, totalSec, referenceFps,
+                    new ScaledProgress(progress, 0.5, 0.5), ct, preview, statistics)) pass2.Run();
+            }
+            else
+            {
+                _logger.LogInformation("FFmpeg in-process concat: {Count} segments -> {Output} encoder={Enc} muxer={Fmt}",
+                    segments.Count, outputPath, encoderName, GetMuxerName(options.Container));
+                using (var session = new ConcatSession(this, probed, effectiveSec, tmpPath, options, pass: 0, null, totalSec, referenceFps,
+                    progress, ct, preview, statistics)) session.Run();
+            }
 
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                File.Move(tmpPath, outputPath);
-                progress?.Report(1.0);
-                _logger.LogInformation("Concat done: {Count} segments -> {Output}", segments.Count, outputPath);
-            }
-            catch
-            {
-                TryDelete(tmpPath);
-                throw;
-            }
+            output.Commit(ct, options.OverwriteOutput);
+            progress?.Report(1.0);
+            _logger.LogInformation("Concat done: {Count} segments -> {Output}", segments.Count, outputPath);
         }, ct);
     }
 
@@ -143,7 +126,7 @@ public sealed unsafe partial class VideoTranscodeService
         private AVFilterContext* _sinkCtx;
         private AVBufferRef* _hwDevice;
         private AVBufferRef* _hwFrames;
-        private EncoderFrameFeeder? _audioFeeder;
+        private AudioFrameFeeder? _audioFeeder;
         private AVStream* _vOutStream;
         private AVStream* _aOutStream;
         private AVPacket* _encPkt;
@@ -195,16 +178,22 @@ public sealed unsafe partial class VideoTranscodeService
             _ct.ThrowIfCancellationRequested();
             try
             {
+                if (_encPkt == null || _decPkt == null || _decFrame == null || _filtFrame == null || _swrFrame == null)
+                    throw new OutOfMemoryException();
                 SetupSharedPipeline();
                 double globalOffsetSec = 0;
                 for (int i = 0; i < _segments.Count; i++)
                 {
                     int loops = Math.Clamp(_segments[i].Segment.LoopCount, 1, ConcatMaxLoopCount);
+                    // 使用本次真实探测和循环顺序定位当前片段，避免界面再次猜测分段和两遍编码的进度。
+                    (_progress as IConcatProgress)?.BeginSegment(i, _totalSec > 0 ? globalOffsetSec / _totalSec : 0,
+                        _totalSec > 0 ? _effectiveSec[i] * loops / _totalSec : 0);
                     for (int loop = 0; loop < loops; loop++)
                     {
                         _ct.ThrowIfCancellationRequested();
-                        DecodeSegmentOnce(_segments[i].Segment, _segments[i].Source, globalOffsetSec);
-                        globalOffsetSec += _effectiveSec[i];
+                        double observed = DecodeSegmentOnce(_segments[i].Segment, _segments[i].Source, globalOffsetSec);
+                        // 部分容器没有声明时长，后续段必须从实际解码尾帧后开始。
+                        globalOffsetSec += _effectiveSec[i] > 0 ? _effectiveSec[i] : observed;
                     }
                 }
                 FlushPipeline();
@@ -224,31 +213,20 @@ public sealed unsafe partial class VideoTranscodeService
         private void SetupSharedPipeline()
         {
             var (refSegment, refSource) = _segments[0];
-            AVFormatContext* inFmt = null;
+            using var input = new FfmpegInput(refSegment.FilePath, _ct);
+            AVFormatContext* inFmt = input.Context;
             AVCodecContext* vDec = null;
             AVCodecContext* aDec = null;
             try
             {
-                AVDictionary* openOpts = null;
-                ffmpeg.av_dict_set(&openOpts, "protocol_whitelist", "file", 0);
-                int ret = ffmpeg.avformat_open_input(&inFmt, refSegment.FilePath, null, &openOpts);
-                ffmpeg.av_dict_free(&openOpts);
-                if (ret < 0) throw FFmpegNative.CreateException(ret, $"无法打开输入文件: {refSegment.FilePath}");
-                if (ffmpeg.avformat_find_stream_info(inFmt, null) < 0)
-                    throw new InvalidOperationException($"无法读取流信息: {refSegment.FilePath}");
                 int vIdx = ffmpeg.av_find_best_stream(inFmt, AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
                 if (vIdx < 0)
                     throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_ConcatNoVideo", refSegment.FilePath));
                 AVStream* vInStream = inFmt->streams[vIdx];
 
-                bool wantAudio = _options.Container != VideoContainer.Gif && _options.AudioCodec != AudioCodec.None;
-                int aIdx = wantAudio
-                    ? ffmpeg.av_find_best_stream(inFmt, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, -1, null, 0)
-                    : -1;
-
                 vDec = OpenDecoder(vInStream);
                 vDec->pkt_timebase = vInStream->time_base;
-                if (aIdx >= 0) aDec = OpenAudioDecoderStream(inFmt->streams[aIdx]);
+                aDec = OpenReferenceAudioDecoder(inFmt);
 
                 // ── 基准画面参数（GIF 源解码为 PAL8，sws 无法以 PAL8 为目标格式，统一改用 BGRA 画布）──
                 _refFormat = (AVPixelFormat)vDec->pix_fmt;
@@ -274,7 +252,7 @@ public sealed unsafe partial class VideoTranscodeService
                 AVFormatContext* ofmtLocal = null;
                 ffmpeg.avformat_alloc_output_context2(&ofmtLocal, null, GetMuxerName(_options.Container), _outputPath);
                 _ofmt = ofmtLocal;
-                if (_ofmt == null) throw new InvalidOperationException($"不支持的输出容器: {_options.Container}");
+                if (_ofmt == null) throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", $"avformat_alloc_output_context2/{_options.Container}"));
                 if (_options.Container == VideoContainer.Gif)
                     TrySetOpt(_ofmt->priv_data, "loop", _options.GifLoop <= 0 ? "0" : _options.GifLoop.ToString());
 
@@ -289,60 +267,67 @@ public sealed unsafe partial class VideoTranscodeService
                 else if (IsVaapiBackend(_options.HardwareBackend) && outputColor.IsHdr) targetPixFmt = "p010le";
 
                 _graph = ffmpeg.avfilter_graph_alloc();
+                if (_graph == null) throw new OutOfMemoryException();
                 _srcCtx = CreateBufferSource(_graph, vDec, vInStream, _refWidth, _refHeight, _refFormat, refTb, _refSar);
                 _sinkCtx = CreateBufferSink(_graph);
                 string filterDesc = BuildFilterDescription(_options, targetPixFmt, BuildColorFilters(sourceColor, outputColor));
                 AVBufferRef* hwDeviceLocal = null;
-                if (!BindGraphAndConfigure(_graph, _srcCtx, _sinkCtx, filterDesc,
-                        IsVaapiBackend(_options.HardwareBackend), "/dev/dri/renderD128", &hwDeviceLocal))
-                    throw new InvalidOperationException($"滤镜图初始化失败: {filterDesc}");
-                _hwDevice = hwDeviceLocal;
+                try
+                {
+                    if (!BindGraphAndConfigure(_graph, _srcCtx, _sinkCtx, filterDesc,
+                            IsVaapiBackend(_options.HardwareBackend), "/dev/dri/renderD128", &hwDeviceLocal))
+                        throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", $"avfilter_graph_config/{filterDesc}"));
+                }
+                finally { _hwDevice = hwDeviceLocal; }
 
                 // hwupload 之后 sink 协商出 hw 帧格式：为 vaapi 编码器派生同源 hw_frames_ctx
                 if (_hwDevice != null)
                 {
                     AVFilterLink* sinkLink = _sinkCtx->inputs[0];
                     _hwFrames = ffmpeg.av_hwframe_ctx_alloc(_hwDevice);
+                    if (_hwFrames == null) throw new OutOfMemoryException();
                     AVHWFramesContext* fc = (AVHWFramesContext*)_hwFrames->data;
                     fc->format = (AVPixelFormat)sinkLink->format;
                     fc->sw_format = outputColor.IsHdr ? AVPixelFormat.AV_PIX_FMT_P010LE : AVPixelFormat.AV_PIX_FMT_NV12;
                     fc->width = sinkLink->w;
                     fc->height = sinkLink->h;
                     if (ffmpeg.av_hwframe_ctx_init(_hwFrames) < 0)
-                        throw new InvalidOperationException("VAAPI 硬件帧池初始化失败");
+                        throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "av_hwframe_ctx_init/VAAPI"));
                 }
 
-                // ── 视频编码器 ──（标称帧率取全段最高帧率，保证最细帧距 ≥ 1 tick，输出按真实时间戳 VFR）
+                // ── 视频编码器 ──
                 _vEnc = ffmpeg.avcodec_alloc_context3(vCodecPtr);
+                if (_vEnc == null) throw new OutOfMemoryException();
                 ConfigureVideoEncoder(_vEnc, _options, _pass, _passLogFile, _sinkCtx->inputs[0],
                     _hwDevice != null ? _hwFrames : null, _ofmt, _referenceFps, targetPixFmt, outputColor.IsHdr);
                 SetEncoderColor(_vEnc, vInStream->codecpar, outputColor, outputColor.IsHdr && !sourceColor.IsHdr);
                 int ret2 = ffmpeg.avcodec_open2(_vEnc, vCodecPtr, null);
-                if (ret2 < 0) throw FFmpegNative.CreateException(ret2, $"视频编码器打开失败 ({encoderName})");
+                if (ret2 < 0) throw new FfmpegOperationException($"avcodec_open2/{encoderName}", ret2);
 
                 _vOutStream = ffmpeg.avformat_new_stream(_ofmt, null);
+                if (_vOutStream == null) throw new OutOfMemoryException();
                 _vOutStream->time_base = _vEnc->time_base;
-                ffmpeg.avcodec_parameters_from_context(_vOutStream->codecpar, _vEnc);
+                FfmpegFile.Check(ffmpeg.avcodec_parameters_from_context(_vOutStream->codecpar, _vEnc), "avcodec_parameters_from_context");
 
-                // ── 音频编码器（基准段有音轨才建；其余段缺音轨时该区间静音）──
+                // ── 音频编码器（用首个含音轨的片段定格式，缺音轨时该区间静音）──
                 if (aDec != null)
                 {
                     AVStream* audioOut = null;
                     _aEnc = SetupAudioEncoder(_ofmt, aDec, _options, out audioOut, out SwrContext* refSwr);
                     _aOutStream = audioOut;
                     ffmpeg.swr_free(&refSwr); // 每段按各自解码器参数另建，见 DecodeSegmentOnce
-                    _audioFeeder = new EncoderFrameFeeder(_aEnc, _ofmt, _aOutStream, _encPkt);
+                    _audioFeeder = new AudioFrameFeeder(_aEnc, _ofmt, _aOutStream);
                 }
 
                 // ── 打开输出、写文件头 ──
                 if ((_ofmt->oformat->flags & ffmpeg.AVFMT_NOFILE) == 0)
                 {
                     int ret3 = ffmpeg.avio_open(&_ofmt->pb, _outputPath, ffmpeg.AVIO_FLAG_WRITE);
-                    if (ret3 < 0) throw FFmpegNative.CreateException(ret3, $"无法创建输出文件: {_outputPath}");
+                    FfmpegFile.Check(ret3, "avio_open");
                     _outputOpened = true;
                 }
                 ret2 = ffmpeg.avformat_write_header(_ofmt, null);
-                if (ret2 < 0) throw FFmpegNative.CreateException(ret2, "写入文件头失败");
+                FfmpegFile.Check(ret2, "avformat_write_header");
 
                 _statistics = _statisticsReporter == null ? null : new EncodingProgress(_progress, _statisticsReporter,
                     _totalSec, ffmpeg.av_q2d(_vEnc->framerate), _pass == 0 ? 1 : _pass, _pass == 0 ? 1 : 2, null);
@@ -352,34 +337,41 @@ public sealed unsafe partial class VideoTranscodeService
             {
                 if (aDec != null) ffmpeg.avcodec_free_context(&aDec);
                 if (vDec != null) ffmpeg.avcodec_free_context(&vDec);
-                if (inFmt != null) ffmpeg.avformat_close_input(&inFmt);
             }
         }
 
-        /// <summary>解码一个片段（含其独立裁剪）并喂入共享管线；globalOffsetSec 为本段在成片时间轴上的起点。</summary>
-        private void DecodeSegmentOnce(VideoConcatSegment segment, SourceInfo src, double globalOffsetSec)
+        private AVCodecContext* OpenReferenceAudioDecoder(AVFormatContext* first)
         {
-            AVFormatContext* inFmt = null;
+            if (_options.Container == VideoContainer.Gif || _options.AudioCodec == AudioCodec.None) return null;
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                var segment = _segments[i];
+                if (!segment.Source.Probe.HasAudio) continue;
+                using var other = i == 0 ? null : new FfmpegInput(segment.Segment.FilePath, _ct);
+                AVFormatContext* input = other == null ? first : other.Context;
+                int index = ffmpeg.av_find_best_stream(input, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, -1, null, 0);
+                if (index >= 0) return OpenAudioDecoderStream(input->streams[index]);
+            }
+            return null;
+        }
+
+        /// <summary>解码一个片段（含其独立裁剪）并喂入共享管线；globalOffsetSec 为本段在成片时间轴上的起点。</summary>
+        private double DecodeSegmentOnce(VideoConcatSegment segment, SourceInfo src, double globalOffsetSec)
+        {
+            using var input = new FfmpegInput(segment.FilePath, _ct);
+            AVFormatContext* inFmt = input.Context;
             AVCodecContext* vDec = null;
             AVCodecContext* aDec = null;
             SwrContext* segSwr = null;
             ConcatVideoConverter? converter = null;
             try
             {
-                AVDictionary* openOpts = null;
-                ffmpeg.av_dict_set(&openOpts, "protocol_whitelist", "file", 0);
-                int ret = ffmpeg.avformat_open_input(&inFmt, segment.FilePath, null, &openOpts);
-                ffmpeg.av_dict_free(&openOpts);
-                if (ret < 0) throw FFmpegNative.CreateException(ret, $"无法打开输入文件: {segment.FilePath}");
-                if (ffmpeg.avformat_find_stream_info(inFmt, null) < 0)
-                    throw new InvalidOperationException($"无法读取流信息: {segment.FilePath}");
-
+                int ret;
                 int vIdx = ffmpeg.av_find_best_stream(inFmt, AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
                 if (vIdx < 0)
                     throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_ConcatNoVideo", segment.FilePath));
                 AVStream* vInStream = inFmt->streams[vIdx];
-                bool wantAudio = _options.Container != VideoContainer.Gif && _options.AudioCodec != AudioCodec.None;
-                int aIdx = wantAudio
+                int aIdx = _aEnc != null
                     ? ffmpeg.av_find_best_stream(inFmt, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, -1, null, 0)
                     : -1;
 
@@ -394,17 +386,9 @@ public sealed unsafe partial class VideoTranscodeService
                 AVRational segTb = vInStream->time_base;
                 double streamTbSec = ffmpeg.av_q2d(segTb);
                 double srcFps = ffmpeg.av_q2d(vInStream->avg_frame_rate);
-                if (srcFps <= 0) srcFps = 30;
+                if (!(srcFps > 0) || !double.IsFinite(srcFps)) srcFps = 30;
                 long frameStep = Math.Max(1, (long)Math.Round((1.0 / srcFps) / Math.Max(1e-9, streamTbSec)));
-                double decodeStart = timeline.Origin;
-                if (timeline.Start > 0)
-                {
-                    // 与单文件路径一致：按裁剪起点前 1 秒回退 seek，保留跨界音频包
-                    double seekPosition = Math.Max(0, timeline.Start - 1);
-                    long target = (long)Math.Round((timeline.Origin + seekPosition) / streamTbSec);
-                    if (ffmpeg.av_seek_frame(inFmt, vIdx, target, ffmpeg.AVSEEK_FLAG_BACKWARD) >= 0)
-                        decodeStart += seekPosition;
-                }
+                double decodeStart = SeekForDecode(inFmt, vInStream, _decPkt, timeline.Start, _ct);
                 long nextPts = (long)Math.Round(decodeStart / streamTbSec);
                 AVRational audioTimeBase = aIdx >= 0 ? inFmt->streams[aIdx]->time_base : default;
                 if (aIdx >= 0) timeline.NextAudioPts = (long)Math.Round(decodeStart / ffmpeg.av_q2d(audioTimeBase));
@@ -415,18 +399,17 @@ public sealed unsafe partial class VideoTranscodeService
                         &_aEnc->ch_layout, _aEnc->sample_fmt, _aEnc->sample_rate,
                         &aDec->ch_layout, aDec->sample_fmt, aDec->sample_rate, 0, null);
                     if (segSwr == null || ffmpeg.swr_init(segSwr) < 0)
-                        throw new InvalidOperationException("音频重采样器初始化失败");
+                        throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "swr_init"));
                 }
 
                 converter = new ConcatVideoConverter(_refWidth, _refHeight, _refFormat, _refSar, _refColorRange);
-                long audioOffsetSamples = _aEnc != null ? (long)Math.Round(globalOffsetSec * _aEnc->sample_rate) : 0;
-                bool audioOffsetApplied = false;
 
                 while ((ret = ffmpeg.av_read_frame(inFmt, _decPkt)) >= 0)
                 {
                     _ct.ThrowIfCancellationRequested();
-                    if (_decPkt->stream_index == vIdx)
+                    if (_decPkt->stream_index == vIdx && !timeline.VideoEnded)
                     {
+                        FfmpegFile.CheckPacket(_decPkt);
                         ret = SendVideoPacket(vDec, _decPkt);
                         if (ret == ErrEagain)
                         {
@@ -434,23 +417,22 @@ public sealed unsafe partial class VideoTranscodeService
                             ProcessSegmentVideoFrames(vDec, converter, timeline, segTb, globalOffsetSec, ref nextPts, frameStep);
                             ret = SendVideoPacket(vDec, _decPkt);
                         }
-                        if (ret < 0 && ret != ErrEagain && ret != ffmpeg.AVERROR_EOF)
-                            throw FFmpegNative.CreateException(ret, "视频解码失败");
+                        FfmpegFile.Check(ret, "avcodec_send_packet/video");
                         ffmpeg.av_packet_unref(_decPkt);
                         ProcessSegmentVideoFrames(vDec, converter, timeline, segTb, globalOffsetSec, ref nextPts, frameStep);
                     }
-                    else if (aDec != null && _decPkt->stream_index == aIdx)
+                    else if (aDec != null && _decPkt->stream_index == aIdx && !timeline.AudioEnded)
                     {
+                        FfmpegFile.CheckPacket(_decPkt);
                         ret = ffmpeg.avcodec_send_packet(aDec, _decPkt);
                         if (ret == ErrEagain)
                         {
-                            ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, audioOffsetSamples, ref audioOffsetApplied);
+                            ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, globalOffsetSec);
                             ret = ffmpeg.avcodec_send_packet(aDec, _decPkt);
                         }
-                        if (ret < 0 && ret != ErrEagain && ret != ffmpeg.AVERROR_EOF)
-                            throw FFmpegNative.CreateException(ret, "音频解码失败");
+                        FfmpegFile.Check(ret, "avcodec_send_packet/audio");
                         ffmpeg.av_packet_unref(_decPkt);
-                        ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, audioOffsetSamples, ref audioOffsetApplied);
+                        ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, globalOffsetSec);
                     }
                     else
                     {
@@ -458,17 +440,20 @@ public sealed unsafe partial class VideoTranscodeService
                     }
                     if (timeline.VideoEnded && timeline.AudioEnded) break;
                 }
-                CheckReadError(ret, segment.FilePath);
+                FfmpegFile.CheckRead(ret, inFmt, _ct);
 
                 // 冲洗本段解码器与重采样器（滤镜图与编码器保持运行，段间不注入 EOF）
-                SendVideoPacket(vDec, null);
+                FfmpegFile.Check(SendVideoPacket(vDec, null), "avcodec_send_packet/video/flush");
                 ProcessSegmentVideoFrames(vDec, converter, timeline, segTb, globalOffsetSec, ref nextPts, frameStep);
                 if (aDec != null)
                 {
-                    ffmpeg.avcodec_send_packet(aDec, null);
-                    ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, audioOffsetSamples, ref audioOffsetApplied);
+                    FfmpegFile.Check(ffmpeg.avcodec_send_packet(aDec, null), "avcodec_send_packet/audio/flush");
+                    ProcessSegmentAudioFrames(aDec, segSwr, timeline, audioTimeBase, globalOffsetSec);
                     FlushSwr(segSwr, _swrFrame, _aEnc, _audioFeeder!, _options.AudioGainDb);
                 }
+                if (!timeline.HasVideo)
+                    throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_ConcatNoVideo", segment.FilePath));
+                return timeline.ObservedDuration;
             }
             finally
             {
@@ -476,7 +461,6 @@ public sealed unsafe partial class VideoTranscodeService
                 if (segSwr != null) ffmpeg.swr_free(&segSwr);
                 if (aDec != null) ffmpeg.avcodec_free_context(&aDec);
                 if (vDec != null) ffmpeg.avcodec_free_context(&vDec);
-                if (inFmt != null) ffmpeg.avformat_close_input(&inFmt);
             }
         }
 
@@ -489,7 +473,7 @@ public sealed unsafe partial class VideoTranscodeService
                 _ct.ThrowIfCancellationRequested();
                 int decoded = ffmpeg.avcodec_receive_frame(vDec, _decFrame);
                 if (decoded is ErrEagain || decoded == ffmpeg.AVERROR_EOF) break;
-                if (decoded < 0) throw FFmpegNative.CreateException(decoded, "Receive decoded video frame");
+                FfmpegFile.Check(decoded, "avcodec_receive_frame/video");
                 if (_decFrame->best_effort_timestamp != ffmpeg.AV_NOPTS_VALUE)
                     _decFrame->pts = _decFrame->best_effort_timestamp;
                 if (_decFrame->pts == ffmpeg.AV_NOPTS_VALUE)
@@ -501,13 +485,13 @@ public sealed unsafe partial class VideoTranscodeService
                 {
                     nextPts = _decFrame->pts + frameStep;
                 }
-                if (timeline.KeepVideo(_decFrame, segTb, out double position))
+                if (timeline.KeepVideo(_decFrame, segTb, out double position, frameStep))
                 {
                     // KeepVideo 已把 pts 重置为段内相对时间；换算到基准 timebase 的全局时间轴
                     long globalPts = (long)Math.Round((_decFrame->pts * ffmpeg.av_q2d(segTb) + globalOffsetSec) / _refTbSec);
                     _previewConverter.Report(_decFrame, position, _preview);
                     AVFrame* frame = converter.Normalize(_decFrame, globalPts);
-                    PushVideoFrame(_srcCtx, _sinkCtx, frame, _filtFrame, _vEnc, _ofmt, _vOutStream, _encPkt, _totalSec, _frameProgress);
+                    PushVideoFrame(_srcCtx, _sinkCtx, frame, _filtFrame, _vEnc, _ofmt, _vOutStream, _encPkt, _totalSec, _frameProgress, _ct);
                 }
                 ffmpeg.av_frame_unref(_decFrame);
             }
@@ -515,18 +499,12 @@ public sealed unsafe partial class VideoTranscodeService
 
         /// <summary>排空音频解码器：裁剪 → 首帧平移到全局时间轴 → 段内重采样 → 送共享音频编码器。</summary>
         private void ProcessSegmentAudioFrames(AVCodecContext* aDec, SwrContext* segSwr, TrimTimeline timeline,
-            AVRational audioTimeBase, long audioOffsetSamples, ref bool audioOffsetApplied)
+            AVRational audioTimeBase, double globalOffsetSec)
         {
-            while (ffmpeg.avcodec_receive_frame(aDec, _decFrame) >= 0)
+            while (FfmpegFile.Received(ffmpeg.avcodec_receive_frame(aDec, _decFrame), "avcodec_receive_frame/audio"))
             {
-                if (timeline.KeepAudio(_decFrame, audioTimeBase, _audioFeeder!))
+                if (timeline.KeepAudio(_decFrame, audioTimeBase, _audioFeeder!, globalOffsetSec))
                 {
-                    // KeepAudio 在段内首帧把 feeder 定位到段内起点；随后平移到全局起点
-                    if (!audioOffsetApplied)
-                    {
-                        _audioFeeder!.AddStartSamples(audioOffsetSamples);
-                        audioOffsetApplied = true;
-                    }
                     ConvertAudioFrame(_decFrame, _swrFrame, _aEnc!, segSwr, _audioFeeder!, _options.AudioGainDb);
                 }
                 ffmpeg.av_frame_unref(_decFrame);
@@ -536,17 +514,15 @@ public sealed unsafe partial class VideoTranscodeService
         /// <summary>全部段解码完成后的一次性冲洗：滤镜图 → 视频编码器 → 音频供料器/编码器 → 封装尾。</summary>
         private void FlushPipeline()
         {
-            ffmpeg.av_buffersrc_add_frame(_srcCtx, null);
-            DrainSink(_sinkCtx, _filtFrame, _vEnc, _ofmt, _vOutStream, _encPkt, _totalSec, _frameProgress);
-            ffmpeg.avcodec_send_frame(_vEnc, null);
+            FfmpegFile.Check(ffmpeg.av_buffersrc_add_frame(_srcCtx, null), "av_buffersrc_add_frame/flush");
+            DrainSinkInto(_sinkCtx, _filtFrame, _vEnc, _ofmt, _vOutStream, _encPkt, _totalSec, _frameProgress, _ct);
+            FfmpegFile.Check(ffmpeg.avcodec_send_frame(_vEnc, null), "avcodec_send_frame/video/flush");
             DrainPackets(_vEnc, _ofmt, _vOutStream, _encPkt, _vEnc->time_base);
-            if (_aEnc != null)
-            {
-                _audioFeeder!.Flush();
-                ffmpeg.avcodec_send_frame(_aEnc, null);
-                DrainPackets(_aEnc, _ofmt, _aOutStream!, _encPkt, _aEnc->time_base);
-            }
-            ffmpeg.av_write_trailer(_ofmt);
+            _audioFeeder?.Flush();
+            _ct.ThrowIfCancellationRequested();
+            FfmpegFile.Finish(_ofmt);
+            if (_vOutStream->nb_frames == 0)
+                throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_NoVideoStream"));
             _previewConverter.Flush(_preview);
             _statistics?.Flush(completed: true);
         }
@@ -667,7 +643,7 @@ public sealed unsafe partial class VideoTranscodeService
             }
             SetRectDestination(dx, dy);
             int ret = ffmpeg.sws_scale(_sws, _srcData, _srcStride, 0, frame->height, _dstData, _dstStride);
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "拼接画面归一化失败");
+            FfmpegFile.Check(ret, "sws_scale");
             _canvas->pts = globalPts;
             _canvas->duration = ffmpeg.AV_NOPTS_VALUE;
             _canvas->sample_aspect_ratio = _refSar;
@@ -688,7 +664,12 @@ public sealed unsafe partial class VideoTranscodeService
 
         private void EnsureCanvas()
         {
-            if (_canvas != null) return;
+            if (_canvas != null)
+            {
+                // buffersrc/编码器允许异步持有旧画布。写下一帧前分离仍被引用的像素，保留黑边。
+                FfmpegFile.Check(ffmpeg.av_frame_make_writable(_canvas), "av_frame_make_writable");
+                return;
+            }
             _canvas = ffmpeg.av_frame_alloc();
             if (_canvas == null) throw new OutOfMemoryException();
             _canvas->format = (int)_refFormat;
@@ -696,7 +677,7 @@ public sealed unsafe partial class VideoTranscodeService
             _canvas->height = _refHeight;
             _canvas->pict_type = AVPictureType.AV_PICTURE_TYPE_NONE;
             if (ffmpeg.av_frame_get_buffer(_canvas, 0) < 0)
-                throw new InvalidOperationException("拼接画布缓冲分配失败");
+                throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "av_frame_get_buffer"));
             var data = new byte_ptrArray4();
             var linesizes = new long_array4();
             for (uint i = 0; i < 4; i++)
@@ -705,7 +686,7 @@ public sealed unsafe partial class VideoTranscodeService
                 linesizes[i] = _canvas->linesize[i];
             }
             int ret = ffmpeg.av_image_fill_black(ref data, in linesizes, _refFormat, _refRange, _refWidth, _refHeight);
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "拼接画布黑底填充失败");
+            FfmpegFile.Check(ret, "av_image_fill_black");
         }
 
         /// <summary>按源显示宽高比（DAR）在基准画布内取最大内接矩形；子采样格式强制偶数尺寸。</summary>
@@ -729,7 +710,7 @@ public sealed unsafe partial class VideoTranscodeService
         private void SetRectDestination(int dx, int dy)
         {
             var descriptor = ffmpeg.av_pix_fmt_desc_get(_refFormat);
-            if (descriptor == null) throw new InvalidOperationException("未知像素格式描述符");
+            if (descriptor == null) throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "av_pix_fmt_desc_get"));
             for (uint plane = 0; plane < 4; plane++)
             {
                 byte* planeData = _canvas->data[plane];
@@ -764,4 +745,10 @@ public sealed unsafe partial class VideoTranscodeService
             return step;
         }
     }
+}
+
+/// <summary>向支持逐段显示的调用方提供全局进度区间，单位与 Report 保持一致。</summary>
+internal interface IConcatProgress : IProgress<double>
+{
+    void BeginSegment(int index, double start, double duration);
 }

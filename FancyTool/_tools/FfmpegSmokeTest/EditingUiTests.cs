@@ -38,6 +38,31 @@ internal static partial class Program
             var view = new VideoTranscodeView { DataContext = vm, Background = Brushes.WhiteSmoke };
             var window = new Window { Width = 1100, Height = 760, Content = view, Title = "Video editing smoke test" };
             window.Show();
+            var preset = view.GetVisualDescendants().OfType<ComboBox>()
+                .Single(c => AutomationProperties.GetAutomationId(c) == "VideoTranscodeHandbrakePreset");
+            var original = ((IViewState)vm).CaptureState();
+            for (int i = 1; i < preset.ItemCount; i++)
+            {
+                if (i == (int)VideoPreset.Gif480p) continue;
+                vm.InterpolationModeIndex = 2;
+                preset.SelectedIndex = (int)VideoPreset.Gif480p;
+                if (vm.SelectedAudioCodec != "None" || vm.GifFps != 15 || vm.IsInterpolationEnabled)
+                    throw new InvalidOperationException("GIF preset did not restore silent 15 fps output");
+                preset.SelectedIndex = i;
+                if (vm.HandbrakePresetIndex != i || vm.SelectedAudioCodec != "AAC" || vm.FpsValue != 30
+                    || vm.SelectedFpsMode != "Peak (max)" || vm.IsInterpolationEnabled)
+                    throw new InvalidOperationException($"Invalid p30 preset {i} after GIF");
+            }
+            vm.FpsValue = 23.976;
+            if (preset.SelectedIndex != 0) throw new InvalidOperationException("Manual rate did not revert to Custom");
+            ((IViewState)vm).RestoreState(new VideoTranscodeViewState
+            {
+                SelectedHandbrakePreset = "HQ 1080p30", SelectedFpsMode = "Same as Source", SelectedAudioCodec = "None"
+            });
+            if (preset.SelectedIndex != 0 || vm.SelectedAudioCodec != "None" || vm.SelectedFpsMode != "Same as Source")
+                throw new InvalidOperationException("Legacy preset migration changed explicit settings");
+            ((IViewState)vm).RestoreState(original);
+            Console.WriteLine("PASS GIF -> all p30 presets, manual rate and legacy settings");
             var tabs = view.FindControl<TabControl>("ParamTabs")!;
             tabs.SelectedIndex = 2;
             vm.IsVideoSrEnabled = true;
@@ -246,7 +271,7 @@ internal static partial class Program
                 window.UpdateLayout();
                 using var image = new RenderTargetBitmap(new PixelSize((int)imageView.Bounds.Width, (int)imageView.Bounds.Height), new Vector(96, 96));
                 image.Render(imageView);
-                image.Save(Path.Combine(workDir, "image-npu-ui.png"));
+                image.Save(Path.Combine(workDir, "image-npu-ui.png"), PngBitmapEncoderOptions.Default);
             }
             window.Close();
             Console.WriteLine("Editing UI: range bindings, per-file batch transcode, boundary constraints, reset, busy state, removal, wide/narrow renders OK");
@@ -282,6 +307,6 @@ internal static partial class Program
         window.UpdateLayout();
         using var bitmap = new RenderTargetBitmap(new PixelSize((int)view.Bounds.Width, (int)view.Bounds.Height), new Vector(96, 96));
         bitmap.Render(view);
-        bitmap.Save(path);
+        bitmap.Save(path, PngBitmapEncoderOptions.Default);
     }
 }

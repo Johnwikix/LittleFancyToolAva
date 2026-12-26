@@ -57,7 +57,7 @@ namespace FancyToolAva.ViewModels
         {
             if (state is not SerialPortViewState saved) return;
 
-            var items = saved.Sessions;
+            var items = saved.Sessions?.Where(static item => item is not null).ToList() ?? [];
             if (items.Count == 0 && !string.IsNullOrEmpty(saved.SelectedPort))
             {
                 items =
@@ -127,7 +127,6 @@ namespace FancyToolAva.ViewModels
             {
                 RemoveSession(session);
             }
-            Sessions.Clear();
 
             SerialSessionViewModel? selected = null;
             foreach (var item in items)
@@ -166,6 +165,7 @@ namespace FancyToolAva.ViewModels
         /// <summary>下拉末尾的"添加端口"项：系统枚举出的端口减去已被会话占用的。</summary>
         protected override void SyncAddItems()
         {
+            var available = AvailablePorts.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var used = Sessions
                 .Select(s => s.SelectedPort)
                 .Where(p => !string.IsNullOrEmpty(p))
@@ -174,7 +174,7 @@ namespace FancyToolAva.ViewModels
             for (int i = Choices.Count - 1; i >= 0; i--)
             {
                 var item = Choices[i];
-                if (item.IsAddItem && item.AddPayload is { } port && used.Contains(port))
+                if (item.IsAddItem && item.AddPayload is { } port && (used.Contains(port) || !available.Contains(port)))
                 {
                     Choices.RemoveAt(i);
                 }
@@ -209,9 +209,18 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private void RefreshPorts()
         {
+            if (IsStopping) return;
             RefreshPortsCore();
+            if (Sessions.Count == 1 && string.IsNullOrWhiteSpace(CurrentSession?.SelectedPort) && AvailablePorts.Count > 0)
+                Sessions[0].SelectedPort = AvailablePorts[0];
             SyncChoiceItems();
             SelectChoice(CurrentSession, reassert: true);
+        }
+
+        public override void Dispose()
+        {
+            _viewStateService.Unregister(this);
+            base.Dispose();
         }
     }
 }

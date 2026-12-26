@@ -202,6 +202,9 @@ internal static class Program
         fixture.Clock.Advance(TimeSpan.FromSeconds(3));
         fixture.Scheduler.TickSeconds();
         Check(revoked == 1 && fixture.Store.Queries == 1, "运行中到期未立即请求结束工具会话");
+        fixture.Store.Current = new(true, false, null);
+        await fixture.Service.RefreshAsync();
+        Check(revoked == 1 && !main.IsWorkspaceEnabled, "重启前的旧窗口被迟到的授权事件重新打开");
     }
 
     private static async Task FirstFailureAsync()
@@ -474,7 +477,8 @@ internal static class Program
             }
         });
         // 验证单项失败不会跳过真正的终止；测试的是生产进程边界，不复制退出实现。
-        LicenseSessionRestarter.Restart(() => throw new IOException("lock probe"), () => throw new IOException("save probe"));
+        LicenseSessionRestarter.RestartAsync(() => throw new IOException("lock probe"),
+            () => throw new IOException("stop probe"), () => throw new IOException("save probe")).GetAwaiter().GetResult();
         return 1;
     }
 

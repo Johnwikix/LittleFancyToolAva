@@ -55,9 +55,11 @@ internal static class LinkTestUdpProtocol
         seq = 0;
         if (packet.Length < HeaderSize) return false;
         if (packet[0] != 0x46 || packet[1] != 0x54 || packet[2] != 0x4C || packet[3] != 0x54) return false;
-        flags = packet[4];
+        uint kind = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(4, 4));
+        if (kind > FlagFinAck) return false;
+        flags = (byte)kind;
         seq = BinaryPrimitives.ReadInt64LittleEndian(packet.Slice(8, 8));
-        return true;
+        return seq >= 0 && seq < long.MaxValue;
     }
 
     public static void WriteHeader(Span<byte> packet, byte flags, long seq)
@@ -93,6 +95,36 @@ internal static class LinkTestUdpProtocol
         receivedPackets = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(0, 8));
         receivedBytes = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(8, 8));
         maxSeq = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(16, 8));
+        return true;
+    }
+}
+
+/// <summary>
+/// 有界滑动位图，按序号去重并接受乱序报文。窗口以外的旧包忽略，
+/// 持续测试也只需固定的 128 KiB，不保留每个报文对象。
+/// </summary>
+internal sealed class LinkTestSequenceWindow
+{
+    private const int Words = 16 * 1024;
+    private readonly ulong[] _bits = new ulong[Words];
+    private long _latest = -1;
+
+    public bool TryAdd(long sequence)
+    {
+        long block = sequence >> 6;
+        if (sequence < 0 || block <= _latest - Words) return false;
+        if (block > _latest)
+        {
+            if (block - _latest >= Words)
+                Array.Clear(_bits);
+            else
+                for (long i = _latest + 1; i <= block; i++) _bits[(int)(i & (Words - 1))] = 0;
+            _latest = block;
+        }
+        ref ulong word = ref _bits[(int)(block & (Words - 1))];
+        ulong mask = 1UL << (int)(sequence & 63);
+        if ((word & mask) != 0) return false;
+        word |= mask;
         return true;
     }
 }

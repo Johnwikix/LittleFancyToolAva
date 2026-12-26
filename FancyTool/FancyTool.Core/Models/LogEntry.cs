@@ -1,57 +1,23 @@
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using FancyToolAva.Utils;
-
 namespace FancyToolAva.Models
 {
-    public partial class LogEntry : ObservableObject
+    /// <summary>不可变日志项可同时供界面显示和后台快照导出。按需格式化，跳过未显示即被淘汰的行。</summary>
+    public sealed class LogEntry(LogKind kind, string text)
     {
-        public LogKind Kind
-        {
-            get;
-            set => SetProperty(ref field, value);
-        }
+        private string? _timestampText;
 
-        public string Text
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
+        public LogKind Kind { get; } = kind;
+        public string Text { get; } = text;
+        public DateTime Timestamp { get; } = DateTime.Now;
+        public string TimestampText => _timestampText ??= Timestamp.ToString("HH:mm:ss.fff");
 
-        public DateTime Timestamp
+        public string Tag => Kind switch
         {
-            get;
-            set => SetProperty(ref field, value);
-        }
-
-        public string TimestampText
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public string Tag
-        {
-            get;
-            set => SetProperty(ref field, value);
-        } = string.Empty;
-
-        public LogEntry() { }
-
-        public LogEntry(LogKind kind, string text)
-        {
-            Kind = kind;
-            Text = text;
-            Timestamp = DateTime.Now;
-            TimestampText = Timestamp.ToString("HH:mm:ss.fff");
-            Tag = kind switch
-            {
-                LogKind.Tx => "TX",
-                LogKind.Rx => "RX",
-                LogKind.Error => "ERR",
-                LogKind.System => "SYS",
-                _ => "INFO"
-            };
-        }
+            LogKind.Tx => "TX",
+            LogKind.Rx => "RX",
+            LogKind.Error => "ERR",
+            LogKind.Warn => "WARN",
+            LogKind.System => "SYS",
+            _ => "INFO"
+        };
     }
 }

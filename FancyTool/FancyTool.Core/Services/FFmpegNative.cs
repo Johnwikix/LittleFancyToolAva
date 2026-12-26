@@ -130,7 +130,7 @@ public static unsafe class FFmpegNative
 
     /// <summary>带 FFmpeg 错误详情的异常（样式与 music_player 的转换器一致）。</summary>
     public static InvalidOperationException CreateException(int errorCode, string message)
-        => new($"{message} (FFmpeg 错误 {errorCode}: {GetErrorString(errorCode)})");
+        => new($"{message} (FFmpeg {errorCode}, {GetErrorString(errorCode)})");
 
     private static unsafe string PtrToString(byte* p)
     {

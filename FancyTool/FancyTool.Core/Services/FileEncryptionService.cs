@@ -1,114 +1,97 @@
-using FancyToolAva.Algorithms.Encryption;
-using Microsoft.Extensions.Logging;
-using Org.BouncyCastle.Utilities.Encoders;
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
+using FancyToolAva.Utils;
+using Microsoft.Extensions.Logging;
+using Org.BouncyCastle.Utilities.Encoders;
 
 namespace FancyToolAva.Services;
 
-public class FileEncryptionService : IFileEncryptionService
+public sealed class FileEncryptionService(ILogger<FileEncryptionService> logger) : IFileEncryptionService
 {
-    private const int BufferSize = 1024 * 1024;
-    private readonly ILogger<FileEncryptionService> _logger;
+    private const int BufferSize = 64 * 1024;
 
-    public FileEncryptionService(ILogger<FileEncryptionService> logger)
+    public Task EncryptFileAsync(string inputFilePath, string outputFilePath, string key, string iv,
+        IProgress<double>? progress = null, CancellationToken cancellationToken = default,
+        string? keyIvType = "text", bool overwrite = true) =>
+        TransformAsync(inputFilePath, outputFilePath, key, iv, keyIvType, true, progress, cancellationToken, overwrite);
+
+    public Task DecryptFileAsync(string inputFilePath, string outputFilePath, string key, string iv,
+        IProgress<double>? progress = null, CancellationToken cancellationToken = default,
+        string? keyIvType = "text", bool overwrite = true) =>
+        TransformAsync(inputFilePath, outputFilePath, key, iv, keyIvType, false, progress, cancellationToken, overwrite);
+
+    private async Task TransformAsync(string inputPath, string outputPath, string key, string iv, string? format,
+        bool encrypt, IProgress<double>? progress, CancellationToken ct, bool overwrite)
     {
-        _logger = logger;
+        ct.ThrowIfCancellationRequested();
+        AtomicOutputFile.EnsureDifferentPaths(inputPath, outputPath);
+        using var aes = Aes.Create();
+        SetKeyAndIv(aes, key, iv, format);
+        using var transform = encrypt ? aes.CreateEncryptor() : aes.CreateDecryptor();
+        await using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        long length = input.Length;
+        if (!encrypt && (length == 0 || length % (aes.BlockSize / 8) != 0))
+            throw new InvalidDataException(LocalizationRegistry.Get("FileEnc.Msg_InvalidCiphertext"));
+
+        using var output = new AtomicOutputFile(outputPath, privateFile: true);
+        // 读模式会在 EOF 消费最后一个块并校验填充。只有读完、写完且关流成功才能替换目标。
+        await using (var source = new CryptoStream(input, transform, CryptoStreamMode.Read, leaveOpen: true))
+        await using (var destination = new FileStream(output.TemporaryPath, FileMode.Truncate, FileAccess.Write,
+            FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan))
+        {
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+            try
+            {
+                int read;
+                while ((read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) != 0)
+                {
+                    await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    if (progress != null && length > 0)
+                        progress.Report(Math.Min(0.99, (double)input.Position / length));
+                }
+                await destination.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            }
+        }
+        output.Commit(ct, overwrite);
+        progress?.Report(1);
+        logger.LogDebug("文件处理完成 {Input} -> {Output}", inputPath, outputPath);
     }
 
-    public async Task EncryptFileAsync(string inputFilePath, string outputFilePath, string key, string iv, IProgress<double>? progress = null, CancellationToken cancellationToken = default, string? keyIvType = "text")
+    internal static int ValidateKeyAndIv(string key, string iv, string? format)
     {
-        await using FileStream inputStream = new(inputFilePath, FileMode.Open, FileAccess.Read);
-        long totalBytes = inputStream.Length;
+        using var aes = Aes.Create();
+        SetKeyAndIv(aes, key, iv, format);
+        return aes.KeySize;
+    }
 
+    private static void SetKeyAndIv(Aes aes, string key, string iv, string? format)
+    {
+        if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(iv))
+            throw new ArgumentException(LocalizationRegistry.Get("FileEnc.Msg_NeedKeyAndIv"));
+
+        byte[] Decode(string value) => format switch
+        {
+            "hex" => Hex.Decode(value),
+            "text" => Encoding.UTF8.GetBytes(value),
+            "base64" => Convert.FromBase64String(value),
+            _ => throw new ArgumentException(LocalizationRegistry.Get("FileEnc.Msg_FileFormatError"))
+        };
+
+        byte[] keyBytes = Decode(key);
         try
         {
-            await using FileStream outputStream = new(outputFilePath, FileMode.Create, FileAccess.Write);
-            using Aes aesAlg = Aes.Create();
-            SetKeyAndIv(aesAlg, key, iv, keyIvType);
-
-            using ICryptoTransform encryptor = aesAlg.CreateEncryptor(aesAlg.Key, aesAlg.IV);
-            await using CryptoStream cryptoStream = new(outputStream, encryptor, CryptoStreamMode.Write);
-
-            byte[] buffer = new byte[BufferSize];
-            int bytesRead;
-            long processedBytes = 0;
-            while ((bytesRead = await inputStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
-            {
-                await cryptoStream.WriteAsync(buffer, 0, bytesRead, cancellationToken);
-                processedBytes += bytesRead;
-                progress?.Report((double)processedBytes / totalBytes);
-            }
-            await cryptoStream.FlushFinalBlockAsync(cancellationToken);
-            progress?.Report(1.0);
-
-            _logger.LogInformation("File encrypted: {Input} -> {Output}", inputFilePath, outputFilePath);
+            aes.Key = keyBytes;
+            aes.IV = Decode(iv);
         }
-        catch (Exception ex)
+        finally
         {
-            try { if (File.Exists(outputFilePath)) File.Delete(outputFilePath); } catch { }
-            _logger.LogError(ex, "File encryption failed: {Input}", inputFilePath);
-            throw;
+            CryptographicOperations.ZeroMemory(keyBytes);
         }
-    }
-
-    public async Task DecryptFileAsync(string inputFilePath, string outputFilePath, string key, string iv, IProgress<double>? progress = null, CancellationToken cancellationToken = default, string? keyIvType = "text")
-    {
-        await using FileStream inputStream = new(inputFilePath, FileMode.Open, FileAccess.Read);
-        long totalBytes = inputStream.Length;
-
-        try
-        {
-            await using FileStream outputStream = new(outputFilePath, FileMode.Create, FileAccess.Write);
-            using Aes aesAlg = Aes.Create();
-            SetKeyAndIv(aesAlg, key, iv, keyIvType);
-
-            using ICryptoTransform decryptor = aesAlg.CreateDecryptor(aesAlg.Key, aesAlg.IV);
-            await using CryptoStream cryptoStream = new(inputStream, decryptor, CryptoStreamMode.Read);
-
-            byte[] buffer = new byte[BufferSize];
-            int bytesRead;
-            long processedBytes = 0;
-            while ((bytesRead = await cryptoStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
-            {
-                await outputStream.WriteAsync(buffer, 0, bytesRead, cancellationToken);
-                processedBytes += bytesRead;
-                progress?.Report((double)processedBytes / totalBytes);
-            }
-            progress?.Report(1.0);
-
-            _logger.LogInformation("File decrypted: {Input} -> {Output}", inputFilePath, outputFilePath);
-        }
-        catch (Exception ex)
-        {
-            try { if (File.Exists(outputFilePath)) File.Delete(outputFilePath); } catch { }
-            _logger.LogError(ex, "File decryption failed: {Input}", inputFilePath);
-            throw;
-        }
-    }
-
-    private static void SetKeyAndIv(Aes aesAlg, string key, string iv, string? keyIvType)
-    {
-        switch (keyIvType)
-        {
-            case "hex":
-                aesAlg.Key = Hex.Decode(key);
-                if (!string.IsNullOrEmpty(iv)) aesAlg.IV = Hex.Decode(iv);
-                break;
-            case "text":
-                aesAlg.Key = Encoding.UTF8.GetBytes(key);
-                if (!string.IsNullOrEmpty(iv)) aesAlg.IV = Encoding.UTF8.GetBytes(iv);
-                break;
-            case "base64":
-                aesAlg.Key = Convert.FromBase64String(key);
-                if (!string.IsNullOrEmpty(iv)) aesAlg.IV = Convert.FromBase64String(iv);
-                break;
-            default:
-                throw new ArgumentException($"Unsupported keyIvType: {keyIvType}");
-        }
-        if (aesAlg.Key.Length is not (16 or 24 or 32))
-            throw new ArgumentException($"Key must be 16, 24, or 32 bytes, got {aesAlg.Key.Length}");
-        if (aesAlg.IV.Length != 16)
-            throw new ArgumentException($"IV must be 16 bytes, got {aesAlg.IV.Length}");
     }
 }

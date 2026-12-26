@@ -1,50 +1,47 @@
-using System.Collections.ObjectModel;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
-using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
 using FancyToolAva.Services;
-using FancyToolAva.Utils;
+using Serilog;
 
 namespace FancyToolAva.ViewModels;
 
-public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileItemOwner
+public partial class ImageConvertViewModel : BatchFileViewModel<ImageFileItem>, IViewState, IViewLifecycle
 {
-    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff", ".gif", ".dds", ".jxl", ".heic"
-    };
+    private static IReadOnlySet<string> ImageExtensions => FancyToolAva.Utils.BatchInputFormats.Image;
 
     private readonly IImageConversionService _imageConversionService;
     private readonly ISuperResolutionService _superResolutionService;
 
-    /// <summary>Gets or sets whether image super-resolution prefers Intel NPU inference.</summary>
+    public bool HasWindowsAcceleration => OperatingSystem.IsWindows();
+    public bool CanEditOptions => CanModify() && !IsHardwareInstalling;
+
     public bool PreferSrNpu
     {
         get => _superResolutionService.PreferNpu;
-        set { if (IsBusy) return; _superResolutionService.PreferNpu = value; SrDeviceText = string.Empty; OnPropertyChanged(); }
+        set
+        {
+            if (!CanEditOptions || !HasWindowsAcceleration || value == _superResolutionService.PreferNpu) return;
+            _superResolutionService.PreferNpu = value;
+            SrDeviceText = string.Empty;
+            OnPropertyChanged();
+        }
     }
 
-    /// <summary>Gets the actual image super-resolution device and any hardware fallback notice.</summary>
     public string SrDeviceText { get => field; private set => SetProperty(ref field, value); } = string.Empty;
-    private readonly IFileDialogService _fileDialogService;
-    private readonly INotificationService _notificationService;
-    private readonly IViewStateService _viewStateService;
-    private CancellationTokenSource? _cts;
-    private int _completedCountField;
-    private int _failedCountField;
-
     string IViewState.ViewName => "imageConvertView";
 
-    public RangeObservableCollection<ImageFileItem> FileItems { get; } = [];
-
-    public ImageFileItem? SelectedFileItem
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
+    public override string DropHint => LocalizationRegistry.Get("ImageConvert.Hint_Drop");
+    protected override Task ResumePendingAsync() => ConvertAsync(unfinishedOnly: true);
+    protected override bool CanResume() => base.CanResume() && CanStartConvert();
+    protected override string FilePickerTitle => LocalizationRegistry.Get("ImageConvert.Picker_SelectImage");
+    protected override string FolderPickerTitle => LocalizationRegistry.Get("ImageConvert.Picker_SelectImageFolder");
+    protected override IReadOnlyList<FilePickerFileType> FileTypes =>
+        [new(LocalizationRegistry.Get("ImageConvert.Picker_ImageFile")) { Patterns = ImageExtensions.Select(x => "*" + x).ToArray() }];
+    protected override bool AcceptFile(string path) => ImageExtensions.Contains(Path.GetExtension(path));
+    protected override ImageFileItem CreateItem(string path) => new(path);
 
     public string? OutputFolder
     {
@@ -61,8 +58,11 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
         get => field;
         set
         {
-            if (SetProperty(ref field, value))
-                OnPropertyChanged(nameof(IsIcoMode));
+            if ((uint)value >= AvailableFormats.Count || !SetProperty(ref field, value)) return;
+            OnPropertyChanged(nameof(IsIcoMode));
+            OnPropertyChanged(nameof(IsHeicMode));
+            OnPropertyChanged(nameof(IsGifMode));
+            RefreshConversionOptions();
         }
     }
 
@@ -71,68 +71,48 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
         get => field;
         set
         {
-            if (SetProperty(ref field, value) && value && IsSuperResolutionEnabled)
-            {
-                _suppressSuperResolutionToggle = true;
-                IsSuperResolutionEnabled = false;
-                _suppressSuperResolutionToggle = false;
-                OnPropertyChanged(nameof(IsDownscaleEnabled));
-            }
-            else
-            {
-                OnPropertyChanged(nameof(IsSuperResolutionEnabled));
-            }
+            if (!SetProperty(ref field, value)) return;
+            if (value) IsSuperResolutionEnabled = false;
         }
     }
 
     public int DownscalePercent
     {
-        get => field;
-        set => SetProperty(ref field, value);
+        get;
+        set => SetProperty(ref field, Math.Clamp(value, 10, 100));
     } = 100;
 
     public int SelectedFilterIndex
     {
-        get => field;
-        set => SetProperty(ref field, value);
+        get;
+        set { if ((uint)value < AvailableFilters.Count) SetProperty(ref field, value); }
     }
 
     public int SelectedSizeIndex
     {
-        get => field;
-        set => SetProperty(ref field, value);
+        get;
+        set { if ((uint)value < AvailableSizes.Count) SetProperty(ref field, value); }
     } = 2;
 
     public bool IsSuperResolutionEnabled
     {
-        get => field;
+        get;
         set
         {
-            if (SetProperty(ref field, value))
-            {
-                if (value && IsDownscaleEnabled && !_suppressSuperResolutionToggle)
-                {
-                    _suppressSuperResolutionToggle = true;
-                    IsDownscaleEnabled = false;
-                    _suppressSuperResolutionToggle = false;
-                }
-                OnPropertyChanged(nameof(IsDownscaleEnabled));
-                OnPropertyChanged(nameof(IsSuperResolutionReady));
-            }
+            if (!SetProperty(ref field, value)) return;
+            if (value) IsDownscaleEnabled = false;
+            RefreshConversionOptions();
         }
     }
 
-    private bool _suppressSuperResolutionToggle;
-
     public int SelectedSrModelIndex
     {
-        get => field;
+        get;
         set
         {
-            if (SetProperty(ref field, value))
-            {
-                OnPropertyChanged(nameof(IsSuperResolutionReady));
-            }
+            if ((uint)value >= AvailableSuperResolutionModels.Count || !SetProperty(ref field, value)) return;
+            SrDeviceText = string.Empty;
+            RefreshConversionOptions();
         }
     } = 3;
 
@@ -145,20 +125,51 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
     public List<int> AvailableSrScales { get; } = [2, 4];
     public List<string> AvailableSrScaleLabels { get; } = ["2x", "4x"];
 
-    public List<string> AvailableSrModelLabels { get; } = [];
+    public IReadOnlyList<LocalizedOption> AvailableSrModelLabels { get; } =
+    [
+        new("ImageConvert.SrModel_RealEsrganX4"),
+        new("ImageConvert.SrModel_RealEsrganX4Anime"),
+        new("ImageConvert.SrModel_RealEsrganGeneralX4v3"),
+        new("ImageConvert.SrModel_SpanClearRealityV1")
+    ];
 
-    public bool IsSuperResolutionReady =>
-        IsSuperResolutionEnabled
-        && SelectedSrModelIndex >= 0
-        && SelectedSrModelIndex < AvailableSuperResolutionModels.Count
-        && (_superResolutionService.IsModelAvailable(AvailableSuperResolutionModels[SelectedSrModelIndex])
-            || IsSuperResolutionDownloading);
+    private int _modelCheck;
+    private bool? _modelInstalled;
+    public bool IsSuperResolutionReady => IsSuperResolutionEnabled && !IsIcoMode && _modelInstalled == true;
+    public bool ShowModelMissingHint => IsSuperResolutionEnabled && !IsIcoMode && _modelInstalled == false && !IsSuperResolutionDownloading;
 
-    public bool ShowModelMissingHint =>
-        IsSuperResolutionEnabled
-        && !IsSuperResolutionReady
-        && !IsSuperResolutionDownloading
-        && string.IsNullOrEmpty(_superResolutionService.LastDownloadError);
+    private void RefreshConversionOptions()
+    {
+        StartConvertCommand.NotifyCanExecuteChanged();
+        ResumeCommand.NotifyCanExecuteChanged();
+        int version = ++_modelCheck;
+        PublishModelAvailability(null);
+        if (!IsSuperResolutionEnabled || IsIcoMode || IsSuperResolutionDownloading || IsDisposed || Operations.Stopping)
+            return;
+        _ = CheckModelAsync(AvailableSuperResolutionModels[SelectedSrModelIndex], version);
+    }
+
+    private async Task CheckModelAsync(SuperResolutionModel model, int version)
+    {
+        // 自定义模型目录可能在慢速共享盘。绑定取值和下载进度通知都不应触发同步文件查询。
+        using var work = Operations.Begin();
+        try
+        {
+            bool exists = await Task.Run(() => _superResolutionService.IsModelAvailable(model));
+            if (version == _modelCheck && !IsDisposed && !Operations.Stopping) PublishModelAvailability(exists);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "无法查询图片模型 {Model} 的本地状态", model);
+        }
+    }
+
+    private void PublishModelAvailability(bool? available)
+    {
+        _modelInstalled = available;
+        OnPropertyChanged(nameof(IsSuperResolutionReady));
+        OnPropertyChanged(nameof(ShowModelMissingHint));
+    }
 
     public bool IsSuperResolutionDownloading => _superResolutionService.IsDownloading;
 
@@ -174,67 +185,20 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
         private set => SetProperty(ref field, value);
     } = string.Empty;
 
-    public bool ModelDownloadHasError
+    public bool IsIcoMode => AvailableFormats[FormatIndex] == "ico";
+    public bool IsHeicMode => AvailableFormats[FormatIndex] == "heic";
+    public bool IsGifMode => AvailableFormats[FormatIndex] == "gif";
+
+    protected override void RefreshCommands()
     {
-        get => field;
-        private set
-        {
-            if (SetProperty(ref field, value))
-                OnPropertyChanged(nameof(ShowModelMissingHint));
-        }
+        OnPropertyChanged(nameof(CanEditOptions));
+        PickOutputFolderCommand.NotifyCanExecuteChanged();
+        OpenOutputFolderCommand.NotifyCanExecuteChanged();
+        StartConvertCommand.NotifyCanExecuteChanged();
+        InstallSrAccelerationCommand.NotifyCanExecuteChanged();
     }
 
-    public bool IsIcoMode => FormatIndex >= 0 && FormatIndex < AvailableFormats.Count && AvailableFormats[FormatIndex] == "ico";
-
-    public bool IsBusy
-    {
-        get => field;
-        set
-        {
-            if (SetProperty(ref field, value))
-            {
-                AddFilesCommand.NotifyCanExecuteChanged();
-                AddFolderCommand.NotifyCanExecuteChanged();
-                ClearListCommand.NotifyCanExecuteChanged();
-                PickOutputFolderCommand.NotifyCanExecuteChanged();
-                OpenOutputFolderCommand.NotifyCanExecuteChanged();
-                StartConvertCommand.NotifyCanExecuteChanged();
-                InstallSrAccelerationCommand.NotifyCanExecuteChanged();
-            }
-        }
-    }
-
-    public int TotalCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public int CompletedCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public int FailedCount
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public double ConversionProgress
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    }
-
-    public string StatusText
-    {
-        get => field;
-        set => SetProperty(ref field, value);
-    } = string.Empty;
-
-    public List<string> AvailableFormats { get; } = ["jpg", "png", "bmp", "webp", "tiff", "dds", "jxl", "heic", "ico"];
+    public List<string> AvailableFormats { get; } = ["jpg", "png", "bmp", "webp", "tiff", "dds", "jxl", "heic", "ico", "gif"];
     public List<string> AvailableFilters { get; } = ["Lanczos", "Mitchell", "Catrom", "Cubic", "Triangle", "Box"];
     public List<int> AvailableSizes { get; } = [16, 32, 48, 64, 128, 256];
     public List<SuperResolutionModel> AvailableSuperResolutionModels { get; } = Enum.GetValues<SuperResolutionModel>()
@@ -246,35 +210,69 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
         IFileDialogService fileDialogService,
         INotificationService notificationService,
         IViewStateService viewStateService)
+        : base(fileDialogService, notificationService, viewStateService)
     {
         _imageConversionService = imageConversionService;
         _superResolutionService = superResolutionService;
-        _fileDialogService = fileDialogService;
-        _notificationService = notificationService;
-        _viewStateService = viewStateService;
-        _viewStateService.Register(this);
-        FileItems.CollectionChanged += (_, _) => StartConvertCommand.NotifyCanExecuteChanged();
-        AvailableSrModelLabels.Add(LocalizationRegistry.Get("ImageConvert.SrModel_RealEsrganX4"));
-        AvailableSrModelLabels.Add(LocalizationRegistry.Get("ImageConvert.SrModel_RealEsrganX4Anime"));
-        AvailableSrModelLabels.Add(LocalizationRegistry.Get("ImageConvert.SrModel_RealEsrganGeneralX4v3"));
-        AvailableSrModelLabels.Add(LocalizationRegistry.Get("ImageConvert.SrModel_SpanClearRealityV1"));
+        viewStateService.Register(this);
         _superResolutionService.DownloadProgressChanged += OnDownloadProgressChanged;
         _superResolutionService.IsDownloadingChanged += OnIsDownloadingChanged;
-        _superResolutionService.DeviceChanged += device => Dispatcher.UIThread.Post(() =>
-            SrDeviceText = device.Name + (device.FallbackReason != null ? " · " + LocalizationRegistry.Get("VideoTranscode.Sr_Fallback") : string.Empty));
-        UpdateStatusText();
+        _superResolutionService.DeviceChanged += OnDeviceChanged;
+    }
+
+    void IViewLifecycle.OnNavigatedTo()
+    {
+        foreach (var label in AvailableSrModelLabels) label.Refresh();
+        RefreshConversionOptions();
+    }
+
+    void IViewLifecycle.OnNavigatedFrom()
+    {
+        // 切换到设置页只使旧目录查询失效，用户启动的转换继续执行。
+        ++_modelCheck;
+    }
+
+    private void OnDeviceChanged(VideoSrDevice device) => Dispatcher.UIThread.Post(() =>
+    {
+        if (!IsDisposed)
+            SrDeviceText = device.Name + (device.FallbackReason != null ? " · " + LocalizationRegistry.Get("VideoTranscode.Sr_Fallback") : string.Empty);
+    });
+
+    public override void Dispose()
+    {
+        if (IsDisposed) return;
+        _superResolutionService.DownloadProgressChanged -= OnDownloadProgressChanged;
+        _superResolutionService.IsDownloadingChanged -= OnIsDownloadingChanged;
+        _superResolutionService.DeviceChanged -= OnDeviceChanged;
+        _hardwareInstallCts?.Cancel();
+        base.Dispose();
     }
 
     private void OnIsDownloadingChanged(object? sender, bool downloading)
     {
+        if (IsDisposed) return;
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnIsDownloadingChanged(sender, downloading));
+            return;
+        }
         OnPropertyChanged(nameof(IsSuperResolutionDownloading));
-        OnPropertyChanged(nameof(IsSuperResolutionReady));
-        OnPropertyChanged(nameof(ShowModelMissingHint));
+        if (downloading)
+        {
+            ModelDownloadProgress = 0;
+            ModelDownloadStatusText = LocalizationRegistry.Get("ImageConvert.Stage_Connecting");
+        }
+        RefreshConversionOptions();
     }
 
     private void OnDownloadProgressChanged(ModelDownloadProgress p)
     {
-        ModelDownloadHasError = p.Stage == ModelDownloadStage.Failed;
+        if (IsDisposed) return;
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnDownloadProgressChanged(p));
+            return;
+        }
         if (p.Stage == ModelDownloadStage.Failed)
         {
             ModelDownloadStatusText = p.Message ?? p.FileName;
@@ -287,11 +285,15 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
         }
         else
         {
-            ModelDownloadStatusText = p.Message ?? p.Stage.ToString();
+            ModelDownloadStatusText = p.Message ?? p.Stage switch
+            {
+                ModelDownloadStage.Connecting => LocalizationRegistry.Get("ImageConvert.Stage_Connecting"),
+                ModelDownloadStage.Verifying => LocalizationRegistry.Get("ImageConvert.Stage_Verifying"),
+                ModelDownloadStage.Done => LocalizationRegistry.Get("ImageConvert.Stage_Done"),
+                _ => p.FileName
+            };
         }
-        OnPropertyChanged(nameof(IsSuperResolutionReady));
-        OnPropertyChanged(nameof(IsSuperResolutionDownloading));
-        OnPropertyChanged(nameof(ShowModelMissingHint));
+
     }
 
     object IViewState.CaptureState() => new ImageConvertViewState
@@ -314,270 +316,78 @@ public partial class ImageConvertViewModel : ViewModelBase, IViewState, IFileIte
     {
         if (state is ImageConvertViewState s)
         {
-            FormatIndex = s.FormatIndex;
+            FormatIndex = (uint)s.FormatIndex < AvailableFormats.Count ? s.FormatIndex : 0;
             OutputFolder = s.OutputFolder;
             IsDownscaleEnabled = s.IsDownscaleEnabled;
-            DownscalePercent = s.DownscalePercent is > 10 and <= 100 ? s.DownscalePercent : 100;
-            SelectedFilterIndex = s.SelectedFilterIndex;
-            SelectedSizeIndex = s.SelectedSizeIndex;
+            DownscalePercent = s.DownscalePercent is >= 10 and <= 100 ? s.DownscalePercent : 100;
+            SelectedFilterIndex = Math.Clamp(s.SelectedFilterIndex, 0, AvailableFilters.Count - 1);
+            SelectedSizeIndex = Math.Clamp(s.SelectedSizeIndex, 0, AvailableSizes.Count - 1);
             int modelIndex = AvailableSuperResolutionModels.IndexOf((SuperResolutionModel)s.SelectedSrModelIndex);
             SelectedSrModelIndex = modelIndex >= 0
                 ? modelIndex
                 : AvailableSuperResolutionModels.IndexOf(SuperResolutionModel.SpanClearRealityV1);
             SelectedSrScaleIndex = s.SelectedSrScaleIndex is 0 or 1 ? s.SelectedSrScaleIndex : 0;
-            // Always restore the SR checkbox. If the model isn't ready yet (still
-            // downloading or download failed), IsSuperResolutionReady / the
-            // download-progress UI / ShowModelMissingHint already convey that.
+            // 未安装的模型在用户启动转换时再准备，恢复界面本身不触发联网。
             IsSuperResolutionEnabled = s.IsSuperResolutionEnabled;
         }
     }
 
     [RelayCommand(CanExecute = nameof(CanModify))]
-    private async Task AddFiles()
-    {
-        IReadOnlyList<FilePickerFileType> filters = [new(LocalizationRegistry.Get("ImageConvert.Picker_ImageFile")) { Patterns = ["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp", "*.tiff", "*.gif", "*.dds", "*.jxl", "*.heic"] }];
-        var paths = await _fileDialogService.PickOpenFilesAsync(LocalizationRegistry.Get("ImageConvert.Picker_SelectImage"), filters);
-        if (paths == null) return;
-        await AddPathsAsync(paths);
-    }
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
-    private async Task AddFolder()
-    {
-        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("ImageConvert.Picker_SelectImageFolder"));
-        if (folder == null) return;
-        await AddPathsAsync(new[] { folder });
-    }
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
-    private void ClearList()
-    {
-        FileItems.Clear();
-        UpdateStatusText();
-    }
-
-    void IFileItemOwner.Remove(ImageFileItem item)
-    {
-        FileItems.Remove(item);
-        UpdateStatusText();
-    }
-
-    public void AddDroppedPaths(IEnumerable<string> paths)
-    {
-        if (IsBusy) return;
-        _ = AddPathsAsync(paths);
-    }
-
-    /// <summary>扫描在后台线程完成（大目录枚举不能占 UI 线程），回到 UI 线程后一次性批量入列表。</summary>
-    private async Task AddPathsAsync(IEnumerable<string> paths)
-    {
-        if (IsBusy) return;
-        string[] roots = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
-        if (roots.Length == 0) return;
-
-        // 已有文件快照在 UI 线程构建：扫描在后台跑，期间其他添加完成会改列表，不能在后台枚举它
-        var existing = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var found = await Task.Run(() => BatchFileScanner.Scan(
-                roots, file => ImageExtensions.Contains(Path.GetExtension(file)), existing))
-            .ConfigureAwait(true);
-        if (IsBusy || found.Count == 0) return;
-
-        var current = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var newItems = new List<ImageFileItem>(found.Count);
-        foreach ((string file, _) in found)
-        {
-            if (current.Contains(file)) continue;
-            current.Add(file);
-            newItems.Add(new ImageFileItem(file) { Owner = this });
-        }
-        FileItems.AddRange(newItems);
-        UpdateStatusText();
-    }
-
-    private bool CanModify() => !IsBusy;
-
-    [RelayCommand(CanExecute = nameof(CanModify))]
     private async Task PickOutputFolder()
     {
-        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("ImageConvert.Picker_SelectOutputDir"));
-        if (folder != null)
-            OutputFolder = folder;
+        if (!CanModify()) return;
+        string? folder = await Dialogs.PickFolderAsync(LocalizationRegistry.Get("ImageConvert.Picker_SelectOutputDir"));
+        if (folder != null && CanModify()) OutputFolder = folder;
     }
 
     [RelayCommand(CanExecute = nameof(CanOpenOutputFolder))]
     private void OpenOutputFolder()
     {
-        if (!string.IsNullOrEmpty(OutputFolder))
-            _fileDialogService.OpenInExplorer(OutputFolder);
+        if (CanOpenOutputFolder() && OutputFolder != null)
+            Dialogs.OpenInExplorer(OutputFolder);
     }
 
     private bool CanOpenOutputFolder()
-        => !IsBusy && !string.IsNullOrEmpty(OutputFolder) && Directory.Exists(OutputFolder!);
+        => CanModify() && !string.IsNullOrWhiteSpace(OutputFolder);
 
     [RelayCommand(CanExecute = nameof(CanStartConvert))]
-    private async Task StartConvert()
+    private Task StartConvert() => ConvertAsync(unfinishedOnly: false);
+
+    private async Task ConvertAsync(bool unfinishedOnly)
     {
-        if (string.IsNullOrEmpty(OutputFolder))
-        {
-            string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("ImageConvert.Picker_SelectOutputDir"));
-            if (folder == null) return;
-            OutputFolder = folder;
-        }
-
-        if (!Directory.Exists(OutputFolder))
-        {
-            _notificationService.ShowError(LocalizationRegistry.Get("ImageConvert.Msg_OutputDirMissing"));
-            return;
-        }
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        IsBusy = true;
-        TotalCount = FileItems.Count;
-        CompletedCount = 0;
-        FailedCount = 0;
-        _completedCountField = 0;
-        _failedCountField = 0;
-        ConversionProgress = 0;
-        UpdateStatusText();
-
+        if (!CanStartConvert()) return;
         string format = AvailableFormats[FormatIndex];
+        bool sr = IsSuperResolutionEnabled && !IsIcoMode;
+        SuperResolutionModel? model = sr ? AvailableSuperResolutionModels[SelectedSrModelIndex] : null;
+        int scale = AvailableSrScales[SelectedSrScaleIndex];
+        int size = AvailableSizes[Math.Clamp(SelectedSizeIndex, 0, AvailableSizes.Count - 1)];
+        string? filter = IsDownscaleEnabled ? AvailableFilters[Math.Clamp(SelectedFilterIndex, 0, AvailableFilters.Count - 1)] : null;
+        int? percent = IsDownscaleEnabled ? Math.Clamp(DownscalePercent, 10, 100) : null;
 
-        bool srEnabled = IsSuperResolutionEnabled && IsSuperResolutionReady && !IsIcoMode;
-        if (IsSuperResolutionEnabled && !IsSuperResolutionReady && IsSuperResolutionDownloading)
-        {
-            _notificationService.ShowWarn(LocalizationRegistry.Get("ImageConvert.Msg_SrModelDownloading"));
-            return;
-        }
-        SuperResolutionModel? srModel = srEnabled ? AvailableSuperResolutionModels[SelectedSrModelIndex] : null;
-        int srScale = AvailableSrScales[SelectedSrScaleIndex];
-
-        // Super-resolution runs one image at a time: the DML session (and its
-        // multi-GB shared-memory reservation) must never be shared across items.
-        int parallelDegree = srEnabled ? 1 : Environment.ProcessorCount;
-
-        foreach (var item in FileItems)
-            item.Status = FileStatus.Pending;
-
-        await Parallel.ForEachAsync(FileItems,
-            new ParallelOptions
+        // 模型准备失败时整批停止，不能将用户要求的超分悄悄降级为普通转码。
+        await RunBatchAsync(OutputFolder, LocalizationRegistry.Get("ImageConvert.Picker_SelectOutputDir"),
+            path => OutputFolder = path, sr ? 1 : Math.Min(3, Environment.ProcessorCount),
+            item => Path.ChangeExtension(item.FileName, format), item => item.Status = FileStatus.Converting,
+            async (input, output, progress, ct) =>
             {
-                MaxDegreeOfParallelism = parallelDegree,
-                CancellationToken = _cts.Token
+                if (format == "ico")
+                {
+                    if (!await _imageConversionService.SaveAsIcoAsync(input, output, size, ct, overwrite: false))
+                        throw new InvalidOperationException(LocalizationRegistry.Get("ImageConvert.Msg_EncodeFailed", format));
+                }
+                else if (await _imageConversionService.ConvertImageFormatAsync(input, output, format, ct,
+                    filterType: filter, progress: progress, scalePercent: percent, superResolutionModel: model,
+                    superResolutionScale: scale, superResolutionService: sr ? _superResolutionService : null, overwrite: false) == null)
+                {
+                    throw new InvalidOperationException(LocalizationRegistry.Get("ImageConvert.Msg_EncodeFailed", format));
+                }
             },
-            async (item, ct) =>
-            {
-                item.Status = FileStatus.Converting;
-                item.Progress = 0;
-                var progress = new ThrottledProgress<double>(p =>
-                {
-                    item.Progress = p;
-                }, TimeSpan.FromMilliseconds(50));
-                try
-                {
-                    if (format == "ico")
-                    {
-                        int size = AvailableSizes[SelectedSizeIndex];
-                        string outputPath = GetUniqueOutputPath(OutputFolder!, item.FileName, "ico");
-                        await _imageConversionService.SaveAsIcoAsync(item.FilePath, outputPath, size, ct);
-                    }
-                    else
-                    {
-                        string? filter = IsDownscaleEnabled ? AvailableFilters[SelectedFilterIndex] : null;
-                        int? scalePct = IsDownscaleEnabled && DownscalePercent < 100 ? DownscalePercent : null;
-                        string outputPath = GetUniqueOutputPath(OutputFolder!, item.FileName, format);
-                        await _imageConversionService.ConvertImageFormatAsync(
-                            item.FilePath,
-                            outputPath,
-                            format,
-                            ct,
-                            null,
-                            filter,
-                            progress,
-                            scalePercent: scalePct,
-                            superResolutionModel: srModel,
-                            superResolutionScale: srScale,
-                            superResolutionService: srEnabled ? _superResolutionService : null);
-                    }
-                    item.Progress = 1.0;
-                    item.Status = FileStatus.Completed;
-                }
-                catch (SuperResolutionOutputTooLargeException ex)
-                {
-                    item.Status = FileStatus.Failed;
-                    item.ErrorMessage = LocalizationRegistry.Get(
-                        "ImageConvert.Msg_SrTooLarge", ex.OutputWidth, ex.OutputHeight, ex.MaxDimension);
-                }
-                catch (OperationCanceledException)
-                {
-                    item.Status = FileStatus.Pending;
-                }
-                catch (Exception ex)
-                {
-                    item.Status = FileStatus.Failed;
-                    item.ErrorMessage = ex.Message;
-                }
-                finally
-                {
-                    bool isFailed = item.Status == FileStatus.Failed;
-                    if (isFailed)
-                        Interlocked.Increment(ref _failedCountField);
-                    int processed = Interlocked.Increment(ref _completedCountField);
-                    int failed = Volatile.Read(ref _failedCountField);
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        CompletedCount = processed - failed;
-                        FailedCount = failed;
-                        ConversionProgress = (double)processed / TotalCount;
-                        UpdateStatusText();
-                    });
-                }
-            });
-
-        IsBusy = false;
-
-        // Return GPU/GL resources: destroy ONNX/DML sessions so their shared-memory
-        // reservations are released back to the OS when the batch is done.
-        // ReleaseSessions 持推理锁并同步 Dispose 原生会话，移出 UI 线程执行。
-        if (srEnabled)
-            await Task.Run(() => _superResolutionService.ReleaseSessions());
-
-        // Return large (multi-GB) LOH allocations to the OS after the batch work is done.
-        await Task.Run(() =>
-        {
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-            GC.WaitForPendingFinalizers();
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-        });
-
-        if (FailedCount == 0)
-            _notificationService.ShowSuccess(LocalizationRegistry.Get("ImageConvert.Msg_AllDone", TotalCount));
-        else
-            _notificationService.ShowWarn(LocalizationRegistry.Get("ImageConvert.Msg_PartialFail", FailedCount, TotalCount));
+            release: sr ? () => Task.Run(_superResolutionService.ReleaseSessions) : null,
+            prepare: model.HasValue ? ct => _superResolutionService.PrepareModelAsync(model.Value, ct) : null,
+            unfinishedOnly: unfinishedOnly);
     }
 
-    private bool CanStartConvert() => !IsBusy && !IsHardwareInstalling && FileItems.Count > 0;
-
-    private static string GetUniqueOutputPath(string folder, string fileName, string extension)
-    {
-        string ext = "." + extension;
-        string basePath = Path.Combine(folder, Path.ChangeExtension(fileName, ext));
-        if (!File.Exists(basePath))
-            return basePath;
-
-        string nameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
-        for (int i = 1; ; i++)
-        {
-            string candidate = Path.Combine(folder, $"{nameWithoutExt}_{i}{ext}");
-            if (!File.Exists(candidate))
-                return candidate;
-        }
-    }
-
-    private void UpdateStatusText()
-    {
-        StatusText = FileItems.Count == 0
-            ? LocalizationRegistry.Get("ImageConvert.Status_Files")
-            : LocalizationRegistry.Get("ImageConvert.Status_FileCount", FileItems.Count);
-    }
+    private bool CanStartConvert() => HasWork() && !IsHardwareInstalling &&
+        (!IsHeicMode || OperatingSystem.IsWindows()) && (IsIcoMode || !IsSuperResolutionEnabled ||
+        (!IsSuperResolutionDownloading && (uint)SelectedSrModelIndex < AvailableSuperResolutionModels.Count));
 }

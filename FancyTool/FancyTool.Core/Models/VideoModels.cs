@@ -163,6 +163,8 @@ public sealed record VideoProbeInfo(
 
 public sealed class VideoTranscodeOptions
 {
+    /// <summary>仅在明确允许时替换已存在的输出文件。图形界面的自动命名任务禁用覆盖。</summary>
+    public bool OverwriteOutput { get; set; } = true;
     /// <summary>Gets or sets how intermediate frames are generated.</summary>
     public Services.VideoInterpolationMode InterpolationMode { get; set; }
     /// <summary>Gets or sets the RIFE model used for interpolation.</summary>
@@ -247,7 +249,7 @@ public sealed class VideoTranscodeOptions
 /// <summary>拼接模式的一个输入片段：源文件、在成片中的循环次数与独立裁剪范围。</summary>
 public sealed record VideoConcatSegment(string FilePath, int LoopCount, double TrimStartSeconds, double? TrimEndSeconds);
 
-public partial class VideoFileItem : ObservableObject
+public partial class VideoFileItem : ObservableObject, IMediaFileItem
 {
     /// <summary>Gets or sets the trim start for this file, in seconds.</summary>
     public double TrimStartSeconds { get; set; }
@@ -324,7 +326,17 @@ public partial class VideoFileItem : ObservableObject
     }
 
     public string ProbeDisplay => ProbeInfo?.Display ?? "—";
-    public string DurationDisplay => ProbeInfo != null ? $"{TimeSpan.FromMilliseconds(ProbeInfo.DurationMs):mm\\:ss}" : "";
+    public string DurationDisplay
+    {
+        get
+        {
+            if (ProbeInfo is not { DurationMs: >= 0 } probe) return string.Empty;
+            long seconds = probe.DurationMs / 1000;
+            return seconds >= 3600
+                ? $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}"
+                : $"{seconds / 60:00}:{seconds % 60:00}";
+        }
+    }
 
     public VideoFileItem(string filePath, string? rootFolder = null)
     {

@@ -1,196 +1,143 @@
+using System.Security.Cryptography;
 using FancyToolAva.Models;
 using FancyToolAva.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.ObjectModel;
 
 namespace FancyToolAva.Services;
 
-public class FolderCompareService : IFolderCompareService
+public sealed class FolderCompareService(ILogger<FolderCompareService> logger) : IFolderCompareService
 {
-    private const int MaxHashParallelism = 8;
+    [Flags]
+    private enum Location { Source = 1, Target = 2, Both = Source | Target }
 
-    private readonly ILogger<FolderCompareService> _logger;
-
-    public FolderCompareService(ILogger<FolderCompareService> logger)
-    {
-        _logger = logger;
-    }
-
-    public async Task<List<FolderCompareResult>> CompareFoldersAsync(
-        string sourceFolder, string targetFolder,
-        bool useHashComparison, bool useMusicTitleComparison,
-        IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
-    {
-        if (!useHashComparison && !useMusicTitleComparison)
+    public Task<List<FolderCompareResult>> CompareFoldersAsync(string sourceFolder, string targetFolder,
+        bool useHashComparison, bool useMusicTitleComparison, IProgress<double>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(async () =>
         {
-            throw new InvalidOperationException(LocalizationRegistry.Get("FolderCompare.Service_NeedCompareMode"));
-        }
+            if (!useHashComparison && !useMusicTitleComparison)
+                throw new InvalidOperationException(LocalizationRegistry.Get("FolderCompare.Service_NeedCompareMode"));
 
-        var sourceFiles = SafeEnumerate(sourceFolder, _logger);
-        var targetFiles = SafeEnumerate(targetFolder, _logger);
+            // 目录枚举、相对路径索引、排序和哈希均不能在 UI 线程执行。
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var files = new Dictionary<string, Location>(comparer);
+            Index(sourceFolder, Location.Source, files, !useHashComparison, cancellationToken);
+            Index(targetFolder, Location.Target, files, !useHashComparison, cancellationToken);
 
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var targetRelPathMap = targetFiles.ToDictionary(
-            f => Path.GetRelativePath(targetFolder, f),
-            f => f,
-            StringComparer.OrdinalIgnoreCase);
-
-        var sourceRelPathMap = sourceFiles.ToDictionary(
-            f => Path.GetRelativePath(sourceFolder, f),
-            f => f,
-            StringComparer.OrdinalIgnoreCase);
-
-        List<FolderCompareResult> results = new(sourceFiles.Count + targetFiles.Count);
-        int processed = 0;
-        int totalItems = sourceFiles.Count + targetFiles.Count;
-        int skippedCount = 0;
-
-        await Parallel.ForEachAsync(sourceFiles,
-            new ParallelOptions
+            int total = files.Count;
+            var results = new List<FolderCompareResult>(total);
+            long nextReport = 0;
+            await Parallel.ForEachAsync(files, new ParallelOptions
             {
-                MaxDegreeOfParallelism = useHashComparison ? Math.Min(MaxHashParallelism, Environment.ProcessorCount) : 1,
+                MaxDegreeOfParallelism = useHashComparison ? Math.Min(4, Environment.ProcessorCount) : 1,
                 CancellationToken = cancellationToken
-            },
-            async (sourceFile, ct) =>
+            }, async (pair, ct) =>
             {
-                string relPath = Path.GetRelativePath(sourceFolder, sourceFile);
-                if (!targetRelPathMap.TryGetValue(relPath, out string? targetFile))
+                var row = new FolderCompareResult { RelativePath = pair.Key };
+                if (pair.Value != Location.Both)
                 {
-                    lock (results)
-                    {
-                        results.Add(new FolderCompareResult
-                        {
-                            RelativePath = relPath,
-                            State = CompareState.SourceOnly,
-                            SourceDetail = "Only in source"
-                        });
-                    }
-                    ReportProgress(progress, ref processed, totalItems);
-                    return;
+                    row.State = pair.Value == Location.Source ? CompareState.SourceOnly : CompareState.TargetOnly;
                 }
-
-                bool match = true;
-                string? sourceDetail = null;
-                string? targetDetail = null;
-                CompareState state = CompareState.Match;
-
-                if (useHashComparison)
+                else
                 {
-                    try
-                    {
-                        string sourceHash = await Task.Run(() => ToolMethod.CalculateFileHash(sourceFile, "SHA256"), ct);
-                        string targetHash = await Task.Run(() => ToolMethod.CalculateFileHash(targetFile, "SHA256"), ct);
-                        sourceDetail = sourceHash;
-                        targetDetail = targetHash;
-                        match = string.Equals(sourceHash, targetHash, StringComparison.OrdinalIgnoreCase);
-                        state = match ? CompareState.Match : CompareState.Different;
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        state = CompareState.SourceOnly;
-                        sourceDetail = "<access denied>";
-                        Interlocked.Increment(ref skippedCount);
-                    }
-                    catch (IOException ex)
-                    {
-                        _logger.LogWarning(ex, "Hash compare failed for {File}", relPath);
-                        state = CompareState.SourceOnly;
-                        sourceDetail = "<io error>";
-                        Interlocked.Increment(ref skippedCount);
-                    }
-                }
-
-                if (match && useMusicTitleComparison)
-                {
-                    string sourceTitle = ExtractMusicTitle(sourceFile);
-                    string targetTitle = ExtractMusicTitle(targetFile);
-                    sourceDetail = sourceTitle;
-                    targetDetail = targetTitle;
-                    match = string.Equals(sourceTitle, targetTitle, StringComparison.OrdinalIgnoreCase);
-                    state = match ? CompareState.Match : CompareState.Different;
+                    string left = Path.Combine(sourceFolder, pair.Key);
+                    string right = Path.Combine(targetFolder, pair.Key);
+                    await ComparePairAsync(row, left, right, useHashComparison, useMusicTitleComparison, ct).ConfigureAwait(false);
                 }
 
                 lock (results)
                 {
-                    results.Add(new FolderCompareResult
+                    results.Add(row);
+                    // 路径并集中的每一行只计一次。避免小文件夹树占满 Dispatcher 队列。
+                    long now = Environment.TickCount64;
+                    if (progress != null && now >= nextReport && results.Count < total)
                     {
-                        RelativePath = relPath,
-                        State = state,
-                        SourceDetail = sourceDetail,
-                        TargetDetail = targetDetail
-                    });
+                        nextReport = now + 50;
+                        progress.Report((double)results.Count / total);
+                    }
                 }
-                ReportProgress(progress, ref processed, totalItems);
-            });
+            }).ConfigureAwait(false);
 
-        foreach (string targetFile in targetFiles)
-        {
             cancellationToken.ThrowIfCancellationRequested();
-            string relPath = Path.GetRelativePath(targetFolder, targetFile);
-            if (!sourceRelPathMap.ContainsKey(relPath))
+            results.Sort((a, b) => comparer.Compare(a.RelativePath, b.RelativePath));
+            cancellationToken.ThrowIfCancellationRequested();
+            progress?.Report(1);
+            return results;
+        }, cancellationToken);
+
+    private static void Index(string folder, Location side, Dictionary<string, Location> files, bool musicOnly, CancellationToken ct)
+    {
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            // 静默跳过无权访问的目录会把另一侧的文件误报为单侧独有。
+            IgnoreInaccessible = false,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
+        };
+        foreach (var path in Directory.EnumerateFiles(folder, "*", options))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (AtomicOutputFile.IsTemporaryPath(path) || (musicOnly && !ToolMethod.IsMusicFile(path))) continue;
+            string key = Path.GetRelativePath(folder, path);
+            files[key] = files.GetValueOrDefault(key) | side;
+        }
+    }
+
+    private async Task ComparePairAsync(FolderCompareResult row, string source, string target,
+        bool hash, bool title, CancellationToken ct)
+    {
+        bool readingTarget = false;
+        try
+        {
+            if (hash)
             {
-                results.Add(new FolderCompareResult
+                row.SourceDetail = await HashAsync(source, ct).ConfigureAwait(false);
+                readingTarget = true;
+                row.TargetDetail = await HashAsync(target, ct).ConfigureAwait(false);
+                if (row.SourceDetail != row.TargetDetail)
                 {
-                    RelativePath = relPath,
-                    State = CompareState.TargetOnly,
-                    TargetDetail = "Only in target"
-                });
-                processed++;
-                progress?.Report((double)processed / totalItems);
+                    row.State = CompareState.Different;
+                    return;
+                }
             }
-        }
-
-        if (skippedCount > 0)
-        {
-            _logger.LogWarning("Folder compare completed with {Skipped} inaccessible items", skippedCount);
-        }
-
-        _logger.LogInformation("Folder compare completed: {Results} results, {Skipped} skipped", results.Count, skippedCount);
-        return results;
-    }
-
-    private static List<string> SafeEnumerate(string folder, ILogger logger)
-    {
-        try
-        {
-            return Directory.EnumerateFiles(folder, "*", new EnumerationOptions
+            if (title && ToolMethod.IsMusicFile(source))
             {
-                RecurseSubdirectories = true,
-                IgnoreInaccessible = true,
-                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
-            }).ToList();
+                ct.ThrowIfCancellationRequested();
+                readingTarget = false;
+                row.SourceDetail = ExtractMusicTitle(source);
+                ct.ThrowIfCancellationRequested();
+                readingTarget = true;
+                row.TargetDetail = ExtractMusicTitle(target);
+                if (!string.Equals(row.SourceDetail, row.TargetDetail, StringComparison.OrdinalIgnoreCase))
+                {
+                    row.State = CompareState.Different;
+                    return;
+                }
+            }
+            row.State = CompareState.Match;
         }
-        catch (UnauthorizedAccessException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            logger.LogWarning(ex, "Cannot enumerate folder: {Folder}", folder);
-            return [];
+            logger.LogWarning(ex, "无法比较文件 {File}", row.RelativePath);
+            if (readingTarget) row.TargetDetail = ex.Message;
+            else row.SourceDetail = ex.Message;
+            row.State = CompareState.Error;
         }
     }
 
-    private static void ReportProgress(IProgress<double>? progress, ref int counter, int total)
+    private static async Task<string> HashAsync(string path, CancellationToken ct)
     {
-        int p = Interlocked.Increment(ref counter);
-        progress?.Report((double)p / total);
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false));
     }
 
-    private string ExtractMusicTitle(string filePath)
+    private static string ExtractMusicTitle(string filePath)
     {
-        if (!ToolMethod.IsMusicFile(filePath))
-            return Path.GetFileNameWithoutExtension(filePath);
-
-        try
-        {
-            string title = new ATL.Track(filePath).Title;
-            return string.IsNullOrEmpty(title)
-                ? Path.GetFileNameWithoutExtension(filePath)
-                : title;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to read music title: {Path}", filePath);
-            return Path.GetFileNameWithoutExtension(filePath);
-        }
+        // ATL 的路径构造函数会把打开失败视作无标签。先取得可读句柄，
+        // 只有可读且确实没有标题的文件才允许退回到文件名。
+        using var input = File.OpenRead(filePath);
+        string title = new ATL.Track(input, Path.GetExtension(filePath)).Title;
+        return string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(filePath) : title;
     }
 }

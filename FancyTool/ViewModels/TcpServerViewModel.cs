@@ -1,3 +1,4 @@
+using System.Net;
 using CommunityToolkit.Mvvm.Input;
 using FancyToolAva.Models;
 using FancyToolAva.Models.ViewStates;
@@ -38,7 +39,7 @@ namespace FancyToolAva.ViewModels
             get;
             set
             {
-                if (SetProperty(ref field, value))
+                if (value is 0 or 1 && SetProperty(ref field, value))
                 {
                     OnFunctionIndexChanged(value);
                 }
@@ -49,7 +50,10 @@ namespace FancyToolAva.ViewModels
         public int LinkRoleIndex
         {
             get;
-            set => SetProperty(ref field, value);
+            set
+            {
+                if (value is 0 or 1 && !LinkTest.IsRunning) SetProperty(ref field, value);
+            }
         }
 
         public int LinkDurationSec
@@ -103,11 +107,11 @@ namespace FancyToolAva.ViewModels
         {
             if (state is not TcpServerViewState saved) return;
 
-            LinkRoleIndex = saved.LinkRoleIndex;
-            LinkDurationSec = saved.LinkDurationSec;
-            LinkChunkKB = saved.LinkChunkKB;
+            LinkRoleIndex = saved.LinkRoleIndex == 1 ? 1 : 0;
+            LinkDurationSec = Math.Clamp(saved.LinkDurationSec, 1, 600);
+            LinkChunkKB = Math.Clamp(saved.LinkChunkKB, 1, 4096);
 
-            var items = saved.Sessions;
+            var items = saved.Sessions?.Where(static item => item is not null).ToList() ?? [];
             if (items.Count == 0)
             {
                 // 旧版扁平存档：转成单会话，地址与端口同时作为链路测试端点。
@@ -130,11 +134,11 @@ namespace FancyToolAva.ViewModels
                 ];
             }
 
-            LinkAddress = string.IsNullOrWhiteSpace(saved.LinkAddress) ? items[0].Address : saved.LinkAddress;
-            LinkPort = string.IsNullOrWhiteSpace(saved.LinkPort) ? items[0].Port : saved.LinkPort;
+            LinkAddress = string.IsNullOrWhiteSpace(saved.LinkAddress) ? items[0].Address ?? string.Empty : saved.LinkAddress;
+            LinkPort = string.IsNullOrWhiteSpace(saved.LinkPort) ? items[0].Port ?? string.Empty : saved.LinkPort;
 
             ReplaceSessions(items, saved.SelectedSessionId);
-            FunctionIndex = saved.FunctionIndex;
+            FunctionIndex = saved.FunctionIndex == 1 ? 1 : 0;
         }
 
         protected override void InitializeDefaultSession()
@@ -176,7 +180,6 @@ namespace FancyToolAva.ViewModels
             {
                 RemoveSession(session);
             }
-            Sessions.Clear();
 
             TcpSessionViewModel? selected = null;
             foreach (var item in items)
@@ -227,19 +230,23 @@ namespace FancyToolAva.ViewModels
         private void OnFunctionIndexChanged(int value)
         {
             // 切到链路测试不再停止任何会话；切回通信调试时停止在途测试。
-            if (value != 1)
-            {
-                _ = _linkTestService.StopAsync();
-            }
+            if (!IsStopping && value != 1 && LinkTest.IsRunning && StopLinkTestCommand.CanExecute(null))
+                StopLinkTestCommand.Execute(null);
         }
 
         [RelayCommand]
         private async Task StartLinkTest()
         {
-            if (LinkTest.IsRunning) return;
+            if (IsStopping || LinkTest.IsRunning || _linkTestService.IsRunning) return;
             if (!int.TryParse(LinkPort, out int portNum) || portNum < 1 || portNum > 65535)
             {
                 _notificationService.ShowWarn(LocalizationRegistry.Get("Tcp.Msg_InvalidPort"));
+                return;
+            }
+
+            if (!IPAddress.TryParse(LinkAddress, out _))
+            {
+                _notificationService.ShowWarn(LocalizationRegistry.Get("Session.Msg_InvalidAddress"));
                 return;
             }
 
@@ -272,6 +279,7 @@ namespace FancyToolAva.ViewModels
             }
             catch (Exception ex)
             {
+                if (IsStopping) return;
                 var failMsg = LocalizationRegistry.Get("LinkTest.Msg_StartFail", ex.Message);
                 LinkTest.Fail(failMsg);
                 _notificationService.ShowError(failMsg);
@@ -280,7 +288,7 @@ namespace FancyToolAva.ViewModels
 
         private int StopAllSessions()
         {
-            var running = Sessions.Where(s => s.IsActive || s.ConnectionStatus == ConnectionStatus.Connecting).ToArray();
+            var running = Sessions.Where(s => s.IsStartingOrActive).ToArray();
             foreach (var session in running)
             {
                 session.StopCommand.Execute(null);
@@ -291,7 +299,26 @@ namespace FancyToolAva.ViewModels
         [RelayCommand]
         private async Task StopLinkTest()
         {
+            try
+            {
+                await _linkTestService.StopAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsStopping) LinkTest.Fail(ex.Message);
+            }
+        }
+
+        protected override async Task StopPageOperationsAsync()
+        {
+            LinkTest.Dispose();
             await _linkTestService.StopAsync();
+        }
+
+        public override void Dispose()
+        {
+            _viewStateService.Unregister(this);
+            base.Dispose();
         }
     }
 }

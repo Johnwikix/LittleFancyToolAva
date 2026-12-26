@@ -120,12 +120,13 @@ public partial class VideoTranscodeViewModel
 
     private async Task CheckHardwareInterpolationAsync()
     {
+        using var work = _activity.Begin();
         try
         {
-            var support = await HardwareVideoInterpolation.GetCapabilitiesAsync().ConfigureAwait(false);
-            Dispatcher.UIThread.Post(() =>
+            var support = await HardwareVideoInterpolation.GetCapabilitiesAsync();
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (_isDisposed) return;
+                if (IsStopping) return;
                 _hardwareInterpolationSupport = support;
                 foreach (var capability in support)
                     InterpolationModes[(int)capability.Mode].SetAvailability(capability.IsSupported, capability.ReasonKey, capability.Detail);
@@ -138,9 +139,9 @@ public partial class VideoTranscodeViewModel
         }
         catch (Exception ex)
         {
-            Dispatcher.UIThread.Post(() =>
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (_isDisposed) return;
+                if (IsStopping) return;
                 foreach (var option in InterpolationModes.Skip(3)) option.SetAvailability(false, "VideoTranscode.Interp_ProbeFailed", ex.Message);
                 IsCheckingInterpolationHardware = false;
                 _pendingHardwareModeIndex = null;
@@ -149,7 +150,7 @@ public partial class VideoTranscodeViewModel
         }
     }
 
-    private bool CanInstallInterpolation() => !IsBusy && !IsInterpolationInstalling && _interpolationService != null;
+    private bool CanInstallInterpolation() => CanModify() && !IsInterpolationInstalling && _interpolationService != null;
 
     [RelayCommand(CanExecute = nameof(CanInstallInterpolation))]
     private Task InstallInterpolationModel() => InstallInterpolation(false);
@@ -159,7 +160,8 @@ public partial class VideoTranscodeViewModel
 
     private async Task InstallInterpolation(bool hardware)
     {
-        if (_interpolationService == null) return;
+        if (!CanInstallInterpolation() || _interpolationService == null) return;
+        using var work = _activity.Begin();
         IsInterpolationInstalling = true;
         IsInterpolationHardwareInstalling = hardware;
         using var cancellation = _interpolationInstallCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
@@ -167,19 +169,32 @@ public partial class VideoTranscodeViewModel
         {
             if (hardware) await _interpolationService.InstallAccelerationAsync(cancellation.Token);
             else await _interpolationService.EnsureModelAsync((VideoInterpolationModel)InterpolationModelIndex, cancellation.Token);
-            InterpolationDownloadText = LocalizationRegistry.Get(hardware ? "VideoTranscode.Sr_HardwareReady" : "VideoTranscode.Sr_ModelReady");
+            if (!IsStopping) InterpolationDownloadText = LocalizationRegistry.Get(hardware ? "VideoTranscode.Sr_HardwareReady" : "VideoTranscode.Sr_ModelReady");
         }
-        catch (OperationCanceledException) { InterpolationDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled"); }
-        catch (Exception ex) { InterpolationDownloadText = ex.Message; if (!_isDisposed) _notificationService.ShowError(ex.Message); }
-        finally { _interpolationInstallCts = null; if (!_isDisposed) { IsInterpolationHardwareInstalling = false; IsInterpolationInstalling = false; } }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!IsStopping) InterpolationDownloadText = LocalizationRegistry.Get("VideoTranscode.Sr_InstallCanceled");
+        }
+        catch (Exception ex)
+        {
+            if (IsStopping) return;
+            InterpolationDownloadText = ex.Message;
+            _notificationService.ShowError(ex.Message);
+        }
+        finally
+        {
+            _interpolationInstallCts = null;
+            IsInterpolationHardwareInstalling = false;
+            IsInterpolationInstalling = false;
+        }
     }
 
     [RelayCommand]
-    private void CancelInterpolationInstallation() => _interpolationInstallCts?.Cancel();
+    private void CancelInterpolationInstallation() => UiOperationTracker.Cancel(_interpolationInstallCts);
 
     private void OnInterpolationDownload(ModelDownloadProgress progress) => Dispatcher.UIThread.Post(() =>
     {
-        if (_isDisposed) return;
+        if (IsStopping) return;
         InterpolationDownloadProgress = progress.TotalBytes is > 0 ? Math.Clamp(progress.BytesDownloaded / (double)progress.TotalBytes.Value, 0, 1) : 0;
         InterpolationDownloadText = progress.Stage == ModelDownloadStage.Done ? LocalizationRegistry.Get("VideoTranscode.Sr_ModelReady")
             : progress.Message ?? $"{progress.FileName} · {progress.BytesDownloaded / 1048576d:0.0} MB";
@@ -188,6 +203,6 @@ public partial class VideoTranscodeViewModel
 
     private void OnInterpolationDevice(VideoSrDevice device) => Dispatcher.UIThread.Post(() =>
     {
-        if (!_isDisposed) InterpolationDeviceText = device.Name + (device.FallbackReason == null ? string.Empty : " · " + LocalizationRegistry.Get("VideoTranscode.Sr_Fallback"));
+        if (!IsStopping) InterpolationDeviceText = device.Name + (device.FallbackReason == null ? string.Empty : " · " + LocalizationRegistry.Get("VideoTranscode.Sr_Fallback"));
     });
 }

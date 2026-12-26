@@ -1,4 +1,4 @@
-using System.Threading.Tasks;
+using FancyToolAva.Utils;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -91,56 +91,50 @@ namespace FancyToolAva.Algorithms.Encryption
             }
         }
 
-        public async Task EncryptFileAsync(string inputFilePath, string outputFilePath, string publicKey, int keyLength)
+        public Task EncryptFileAsync(string inputFilePath, string outputFilePath, string publicKey, int keyLength) =>
+            EncryptFileAsync(inputFilePath, outputFilePath, publicKey, keyLength, CancellationToken.None, overwrite: true);
+
+        public Task DecryptFileAsync(string inputFilePath, string outputFilePath, string privateKey, int keyLength) =>
+            DecryptFileAsync(inputFilePath, outputFilePath, privateKey, keyLength, CancellationToken.None, overwrite: true);
+
+        public Task EncryptFileAsync(string inputFilePath, string outputFilePath, string publicKey, int keyLength,
+            CancellationToken cancellationToken, bool overwrite) =>
+            ProcessFileAsync(inputFilePath, outputFilePath, publicKey, true, cancellationToken, overwrite);
+
+        public Task DecryptFileAsync(string inputFilePath, string outputFilePath, string privateKey, int keyLength,
+            CancellationToken cancellationToken, bool overwrite) =>
+            ProcessFileAsync(inputFilePath, outputFilePath, privateKey, false, cancellationToken, overwrite);
+
+        private static async Task ProcessFileAsync(string inputPath, string outputPath, string key, bool encrypt,
+            CancellationToken ct, bool overwrite)
         {
-            using (var rsa = RSA.Create())
+            ct.ThrowIfCancellationRequested();
+            AtomicOutputFile.EnsureDifferentPaths(inputPath, outputPath);
+            using var rsa = RSA.Create();
+            rsa.ImportFromPem(key);
+            // 保留原有分块格式，按实际导入的密钥确定块大小。短读不等于到达块或文件末尾。
+            int keySizeBytes = rsa.KeySize / 8;
+            byte[] inputBytes = new byte[encrypt ? keySizeBytes - 11 : keySizeBytes];
+            byte[] outputBytes = new byte[keySizeBytes];
+            await using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                64 * 1024, FileOptions.SequentialScan | FileOptions.Asynchronous);
+            using var destination = new AtomicOutputFile(outputPath, privateFile: !encrypt);
+            await using (var output = new FileStream(destination.TemporaryPath, FileMode.Truncate, FileAccess.Write,
+                FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
-                rsa.ImportFromPem(publicKey);
-                int keySizeBytes = rsa.KeySize / 8;
-                int maxDataSize = keySizeBytes - 11;
-                int encryptedBlockSize = keySizeBytes;
-
-                await using (var inputFileStream = new FileStream(inputFilePath, FileMode.Open, FileAccess.Read))
-                await using (var tmpStream = new FileStream(outputFilePath + ".tmp", FileMode.Create, FileAccess.Write))
+                while (true)
                 {
-                    byte[] buffer = new byte[maxDataSize];
-                    int bytesRead;
-                    while ((bytesRead = await inputFileStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
-                    {
-                        byte[] dataToEncrypt = bytesRead == buffer.Length ? buffer : buffer[..bytesRead];
-                        byte[] encryptedData = rsa.Encrypt(dataToEncrypt, RSAEncryptionPadding.Pkcs1);
-                        await tmpStream.WriteAsync(encryptedData, 0, encryptedData.Length);
-                    }
+                    int count = await input.ReadAtLeastAsync(inputBytes, inputBytes.Length, throwOnEndOfStream: false, ct)
+                        .ConfigureAwait(false);
+                    if (count == 0) break;
+                    ct.ThrowIfCancellationRequested();
+                    int written = encrypt
+                        ? rsa.Encrypt(inputBytes.AsSpan(0, count), outputBytes, RSAEncryptionPadding.Pkcs1)
+                        : rsa.Decrypt(inputBytes.AsSpan(0, count), outputBytes, RSAEncryptionPadding.Pkcs1);
+                    await output.WriteAsync(outputBytes.AsMemory(0, written), ct).ConfigureAwait(false);
                 }
-                if (File.Exists(outputFilePath))
-                    File.Delete(outputFilePath);
-                File.Move(outputFilePath + ".tmp", outputFilePath);
             }
-        }
-
-        public async Task DecryptFileAsync(string inputFilePath, string outputFilePath, string privateKey, int keyLength)
-        {
-            using (var rsa = RSA.Create())
-            {
-                rsa.ImportFromPem(privateKey);
-                int keySizeBytes = rsa.KeySize / 8;
-
-                await using (var inputFileStream = new FileStream(inputFilePath, FileMode.Open, FileAccess.Read))
-                await using (var tmpStream = new FileStream(outputFilePath + ".tmp", FileMode.Create, FileAccess.Write))
-                {
-                    byte[] buffer = new byte[keySizeBytes];
-                    int bytesRead;
-                    while ((bytesRead = await inputFileStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
-                    {
-                        byte[] blockToDecrypt = bytesRead == keySizeBytes ? buffer : buffer[..bytesRead];
-                        byte[] decryptedData = rsa.Decrypt(blockToDecrypt, RSAEncryptionPadding.Pkcs1);
-                        await tmpStream.WriteAsync(decryptedData, 0, decryptedData.Length);
-                    }
-                }
-                if (File.Exists(outputFilePath))
-                    File.Delete(outputFilePath);
-                File.Move(outputFilePath + ".tmp", outputFilePath);
-            }
+            destination.Commit(ct, overwrite);
         }
     }
 }

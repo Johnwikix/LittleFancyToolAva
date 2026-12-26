@@ -17,6 +17,7 @@
     <InternalsVisibleTo Include="fancy-tool" />
     <InternalsVisibleTo Include="FfmpegSmokeTest" />
     <InternalsVisibleTo Include="BatchSmokeTest" />
+    <InternalsVisibleTo Include="DesktopSmokeTest" />
     <InternalsVisibleTo Include="LicenseSmokeTest" />
     <InternalsVisibleTo Include="LinkTestSmokeTest" />
     <InternalsVisibleTo Include="AudioSmokeTest" />
@@ -52,7 +53,8 @@
     <PackageReference Include="z440.atl.core" Version="7.16.0" />
     <PackageReference Include="Serilog" Version="4.4.0" />
     <PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="2.4.89" Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0'" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <!-- 包的 build props 按 x64 额外复制 Windows DLL。Linux 只用 NuGet 的运行时和原生资产。 -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" ExcludeAssets="build" Condition="'$(TargetFramework)' == 'net11.0'" />
   </ItemGroup>
 
   <PropertyGroup>

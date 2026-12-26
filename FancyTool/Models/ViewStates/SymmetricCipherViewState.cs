@@ -1,6 +1,6 @@
 namespace FancyToolAva.Models.ViewStates;
 
-public class SymmetricCipherViewState
+public sealed record SymmetricCipherViewState
 {
     public string InputText { get; set; } = string.Empty;
     public string OutputText { get; set; } = string.Empty;

@@ -1,3 +1,4 @@
+using FancyToolAva.Utils;
 using FancyToolAva.AudioEnhancement;
 using FFmpeg.AutoGen;
 using FancyToolAva.Models;
@@ -39,32 +40,19 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
 
     // ─────────────────────────── 探测 ───────────────────────────
 
-    // Root the native callback; its opaque deadline lives until avformat_close_input returns.
-    private static readonly AVIOInterruptCB_callback ProbeInterrupt = static opaque =>
-        System.Diagnostics.Stopwatch.GetTimestamp() >= *(long*)opaque ? 1 : 0;
-
     public Task<AudioProbeInfo?> ProbeAsync(string inputPath, CancellationToken ct = default)
     {
-        if (!File.Exists(inputPath)) throw new FileNotFoundException(inputPath);
         return Task.Run<AudioProbeInfo?>(() =>
         {
             ct.ThrowIfCancellationRequested();
+            if (!File.Exists(inputPath)) throw new FileNotFoundException(inputPath);
             if (!FFmpegNative.TryLoad(out Exception? loadError))
                 throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegLoadFailed", loadError!.Message));
 
-            AVFormatContext* fmt = null;
-            AVDictionary* options = null;
-            long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + 10 * System.Diagnostics.Stopwatch.Frequency;
             try
             {
-                fmt = ffmpeg.avformat_alloc_context();
-                if (fmt == null) return null;
-                fmt->interrupt_callback = new AVIOInterruptCB { callback = ProbeInterrupt, opaque = &deadline };
-                fmt->probesize = 1024 * 1024;
-                fmt->max_analyze_duration = 2 * ffmpeg.AV_TIME_BASE;
-                ffmpeg.av_dict_set(&options, "protocol_whitelist", "file", 0);
-                if (ffmpeg.avformat_open_input(&fmt, inputPath, null, &options) < 0 || fmt == null) return null;
-                if (ffmpeg.avformat_find_stream_info(fmt, null) < 0) return null;
+                using var input = new FfmpegInput(inputPath, ct, timeoutSeconds: 10, probeBytes: 1024 * 1024, analyzeSeconds: 2);
+                AVFormatContext* fmt = input.Context;
                 int si = ffmpeg.av_find_best_stream(fmt, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, -1, null, 0);
                 if (si < 0) return null;
 
@@ -90,14 +78,9 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
 
                 return new AudioProbeInfo(inputPath, codec, sampleRate, channels, bitDepth, bitRateKbps, (long)durationMs, isDsd);
             }
-            catch (Exception)
+            catch (InvalidOperationException)
             {
                 return null;
-            }
-            finally
-            {
-                if (options != null) ffmpeg.av_dict_free(&options);
-                if (fmt != null) ffmpeg.avformat_close_input(&fmt);
             }
         }, ct);
     }
@@ -107,37 +90,34 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
     public Task ConvertAsync(string inputPath, string outputPath, AudioConvertOptions options,
         IProgress<double>? progress = null, CancellationToken ct = default)
     {
-        if (!File.Exists(inputPath)) throw new FileNotFoundException(inputPath);
         return Task.Run(() =>
         {
+            ct.ThrowIfCancellationRequested();
+            if (!File.Exists(inputPath)) throw new FileNotFoundException(inputPath);
             if (!FFmpegNative.TryLoad(out Exception? loadError))
                 throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegLoadFailed", loadError!.Message));
 
-            string tmpPath = outputPath + ".tmp";
-            try
-            {
-                ConversionMetadata? metadata = options.CopyMetadata ? TryReadMetadata(inputPath) : null;
-                Convert(inputPath, tmpPath, options, metadata, progress, ct);
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                File.Move(tmpPath, outputPath);
-            }
-            catch
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                throw;
-            }
+            ct.ThrowIfCancellationRequested();
+            AtomicOutputFile.EnsureDifferentPaths(inputPath, outputPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+            using var output = new AtomicOutputFile(outputPath);
+            Convert(inputPath, output.TemporaryPath, options, progress, ct);
+            output.Commit(ct, options.OverwriteOutput);
+            progress?.Report(1.0);
+            _logger.LogInformation("Audio convert done: {Input} -> {Output} ({Format})", inputPath, outputPath, options.Format);
         }, ct);
     }
 
     private void Convert(string inputPath, string outputPath, AudioConvertOptions o,
-        ConversionMetadata? metadata, IProgress<double>? progress, CancellationToken ct)
+        IProgress<double>? progress, CancellationToken ct)
     {
         bool isDsd = Path.GetExtension(inputPath.AsSpan()).Equals(".dsf", StringComparison.OrdinalIgnoreCase)
                   || Path.GetExtension(inputPath.AsSpan()).Equals(".dff", StringComparison.OrdinalIgnoreCase);
         bool applyGain = Math.Abs(o.GainDb) > 0.01;
         double gainLinear = applyGain ? Math.Pow(10, o.GainDb / 20.0) : 1.0;
 
-        AVFormatContext* inFmt = null;
+        using var input = new FfmpegInput(inputPath, ct);
+        AVFormatContext* inFmt = input.Context;
         AVCodecContext* decCtx = null;
         AVFormatContext* ofmtCtx = null;
         AVCodecContext* encCtx = null;
@@ -147,35 +127,34 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
         AVFrame* decFrame = ffmpeg.av_frame_alloc();
         AVFrame* swrFrame = ffmpeg.av_frame_alloc();
         AVFrame* gainFrame = ffmpeg.av_frame_alloc();
-        FrameFeeder? feeder = null;
+        AudioFrameFeeder? feeder = null;
         EnhancementFeeder? enhancement = null;
         IAudioUpsamplingProcessor? upsampler = null;
 
         try
         {
-            int ret = ffmpeg.avformat_open_input(&inFmt, inputPath, null, null);
-            if (ret < 0) throw FFmpegNative.CreateException(ret, $"无法打开音频文件: {inputPath}");
-            if (ffmpeg.avformat_find_stream_info(inFmt, null) < 0)
-                throw new InvalidOperationException($"无法读取流信息: {inputPath}");
-
+            if (pkt == null || decFrame == null || swrFrame == null || gainFrame == null)
+                throw new OutOfMemoryException();
+            int ret;
             int streamIndex = ffmpeg.av_find_best_stream(inFmt, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, -1, null, 0);
             if (streamIndex < 0)
             {
                 // 实测用户库里的 .flac 有 RAR/ZIP 改名、0 字节空文件：把检测到的容器报出来，别只说"没有音频流"
                 string container = VideoTranscodeService.PtrToString(inFmt->iformat->name);
                 string size = new FileInfo(inputPath).Length.ToString("N0");
-                throw new InvalidOperationException(
-                    $"{LocalizationRegistry.Get("AudioTranscode.Msg_NoAudioStream")} 容器={container}，文件 {size} 字节（疑似非音频文件，被改了扩展名）: {inputPath}");
+                throw new InvalidOperationException(LocalizationRegistry.Get(
+                    "AudioTranscode.Msg_NoAudioStreamDetails", container, size, inputPath));
             }
             AVStream* inStream = inFmt->streams[streamIndex];
 
             AVCodec* decoder = ffmpeg.avcodec_find_decoder(inStream->codecpar->codec_id);
-            if (decoder == null) throw new InvalidOperationException($"没有可用解码器: {inStream->codecpar->codec_id}");
+            if (decoder == null) throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", $"avcodec_find_decoder/{inStream->codecpar->codec_id}"));
             decCtx = ffmpeg.avcodec_alloc_context3(decoder);
-            ffmpeg.avcodec_parameters_to_context(decCtx, inStream->codecpar);
+            if (decCtx == null) throw new OutOfMemoryException();
+            FfmpegFile.Check(ffmpeg.avcodec_parameters_to_context(decCtx, inStream->codecpar), "avcodec_parameters_to_context");
+            decCtx->pkt_timebase = inStream->time_base;
             decCtx->thread_count = 0;
-            if (ffmpeg.avcodec_open2(decCtx, decoder, null) < 0)
-                throw new InvalidOperationException("解码器打开失败");
+            FfmpegFile.Check(ffmpeg.avcodec_open2(decCtx, decoder, null), "avcodec_open2/audio");
 
             // WAV/PCM 解码器常给出 UNSPEC 顺序布局；仅补全未知布局（E-AC-3 的 5.1(side) 不能替换）
             if (decCtx->ch_layout.order == AVChannelOrder.AV_CHANNEL_ORDER_UNSPEC)
@@ -204,16 +183,17 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 out string muxerName, out AVCodecID encCodecId, out AVSampleFormat encFmt, out int flacBps);
 
             ffmpeg.avformat_alloc_output_context2(&ofmtCtx, null, muxerName, outputPath);
-            if (ofmtCtx == null) throw new InvalidOperationException($"不支持的输出格式: {o.Format}");
+            if (ofmtCtx == null) throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", $"avformat_alloc_output_context2/{o.Format}"));
 
             AVCodec* encoder = ffmpeg.avcodec_find_encoder(encCodecId);
-            if (encoder == null) throw new InvalidOperationException($"没有可用编码器: {encCodecId}");
+            if (encoder == null) throw new InvalidOperationException(LocalizationRegistry.Get("VideoTranscode.Msg_EncoderUnavailable", encCodecId));
 
             encCtx = ffmpeg.avcodec_alloc_context3(encoder);
+            if (encCtx == null) throw new OutOfMemoryException();
             encCtx->sample_fmt = encFmt;
             encCtx->sample_rate = outRate;
             // 对齐编码器实际支持的采样格式（构建差异兜底），并回写本地 encFmt 供 swr 管线使用
-            encFmt = AlignSampleFormat(encCtx, encoder, encFmt);
+            encFmt = FfmpegAudio.AlignSampleFormat(encCtx, encoder, encFmt);
             encCtx->sample_fmt = encFmt;
             bool lossless = IsLossless(encCodecId);
             encCtx->bit_rate = lossless ? 0 : Math.Max(16, o.BitrateKbps) * 1000L;
@@ -224,17 +204,8 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 encCtx->global_quality = VorbisQualityFor(o.BitrateKbps) * ffmpeg.FF_QP2LAMBDA;
                 encCtx->bit_rate = 0;
             }
-            ffmpeg.av_channel_layout_copy(&encCtx->ch_layout, &decCtx->ch_layout);
-            // lame 等编码器只接受原生声道布局；统一规范化。
-            // av_channel_layout_uninit 会 memset 清零整个结构，声道数必须先取出再重设。
-            int srcChannels = Math.Max(1, encCtx->ch_layout.nb_channels);
-            ffmpeg.av_channel_layout_uninit(&encCtx->ch_layout);
-            ffmpeg.av_channel_layout_default(&encCtx->ch_layout, srcChannels);
-            SelectEncoderChannelLayout(encCtx, encoder);
-            // 采样率对齐编码器支持表（lame 最高 48k、libopus 五档），避免高采样率直接失败
-            // This encoder does not advertise a supported-rate table but rejects rates above 48 kHz.
-            if (enhance && encCodecId == AVCodecID.AV_CODEC_ID_WMAV2) outRate = Math.Min(outRate, 48000);
-            outRate = SnapRateToEncoder(encCtx, encoder, outRate);
+            FfmpegAudio.SetEncoderChannelLayout(encCtx, encoder, decCtx);
+            outRate = FfmpegAudio.SnapRateToEncoder(encCtx, encoder, outRate);
             encCtx->sample_rate = outRate;
             if (flacBps > 0) encCtx->bits_per_raw_sample = flacBps;
             if (encCodecId == AVCodecID.AV_CODEC_ID_FLAC) encCtx->compression_level = FlacCompressionLevel;
@@ -244,12 +215,19 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
             int openChannels = encCtx->ch_layout.nb_channels; // open2 失败路径会重置 ch_layout，先取值
             ret = ffmpeg.avcodec_open2(encCtx, encoder, null);
             if (ret < 0)
-                throw FFmpegNative.CreateException(ret, $"编码器打开失败 ({encCodecId}, {outRate} Hz, {openChannels} 声道, {encCtx->sample_fmt})");
+                throw new FfmpegOperationException($"avcodec_open2/{encCodecId}, {outRate} Hz, {openChannels} ch, {encCtx->sample_fmt}", ret);
 
             AVStream* outStream = ffmpeg.avformat_new_stream(ofmtCtx, null);
+            if (outStream == null) throw new OutOfMemoryException();
             outStream->time_base = new AVRational { num = 1, den = outRate };
-            ffmpeg.avcodec_parameters_from_context(outStream->codecpar, encCtx);
+            FfmpegFile.Check(ffmpeg.avcodec_parameters_from_context(outStream->codecpar, encCtx), "avcodec_parameters_from_context");
 
+            // 确认输入有效且目标支持元数据后再打开 ATL，避免无效文件和纯 PCM 输出重复读取。
+            ct.ThrowIfCancellationRequested();
+            ConversionMetadata? metadata = o.CopyMetadata &&
+                (SupportsInlineTags(muxerName) || SupportsAttachedPicCover(muxerName, encCodecId))
+                ? TryReadMetadata(inputPath) : null;
+            ct.ThrowIfCancellationRequested();
             // 封面：mp3/flac/m4a 走附加图片流；ogg/opus 走 METADATA_BLOCK_PICTURE 注释。
             // 损坏封面（解析不出宽高，如截断 JPEG）必须跳过：mp4/m4a 封装器会因
             // 0x0 尺寸的视频流在 write_header 直接 EINVAL，导致整首歌失败。
@@ -266,7 +244,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
             if ((ofmtCtx->oformat->flags & ffmpeg.AVFMT_NOFILE) == 0)
             {
                 ret = ffmpeg.avio_open(&ofmtCtx->pb, outputPath, ffmpeg.AVIO_FLAG_WRITE);
-                if (ret < 0) throw FFmpegNative.CreateException(ret, $"无法创建输出文件: {outputPath}");
+                FfmpegFile.Check(ret, "avio_open");
             }
 
             // 标签在 write_header 时落入容器（wav/aiff 不写）
@@ -278,8 +256,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 ffmpeg.av_dict_set(&headerOpts, "movflags", "+faststart", 0); // m4a 元数据前置，利于流式播放
             int headerRet = ffmpeg.avformat_write_header(ofmtCtx, &headerOpts);
             ffmpeg.av_dict_free(&headerOpts);
-            if (headerRet < 0)
-                throw FFmpegNative.CreateException(headerRet, "写入文件头失败");
+            FfmpegFile.Check(headerRet, "avformat_write_header");
 
             // 附加封面包：首个写入，位于所有音频包之前
             if (picStream != null)
@@ -294,8 +271,8 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
 
             ffmpeg.swr_alloc_set_opts2(&swr, &encCtx->ch_layout, primaryFmt, processingRate,
                 &decCtx->ch_layout, decCtx->sample_fmt, decCtx->sample_rate, 0, null);
-            if (swr == null) throw new InvalidOperationException("swresample 创建失败");
-            if (ffmpeg.swr_init(swr) < 0) throw new InvalidOperationException("swresample 初始化失败");
+            if (swr == null) throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "swr_alloc_set_opts2"));
+            FfmpegFile.Check(ffmpeg.swr_init(swr), "swr_init");
 
             // 跟踪 swr 实际按什么输入参数初始化：拼接/损坏的 MP3 会在文件中途切换
             // 采样率/声道数（实测 44.1k 立体声 → 24k、结尾混入单声道帧），固定参数的
@@ -321,7 +298,10 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 ffmpeg.swr_alloc_set_opts2(&fresh, &encoderCtx->ch_layout, primaryFmt, processingRate,
                     &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, null);
                 if (fresh == null || ffmpeg.swr_init(fresh) < 0)
-                    throw new InvalidOperationException("重采样器按新输入参数重建失败");
+                {
+                    if (fresh != null) ffmpeg.swr_free(&fresh);
+                    throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "swr_init"));
+                }
                 SwrContext* old = swr;
                 swr = fresh;
                 if (old != null) ffmpeg.swr_free(&old);
@@ -337,10 +317,10 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 ffmpeg.swr_alloc_set_opts2(&gainSwr, &encCtx->ch_layout, encFmt, outRate,
                     &encCtx->ch_layout, AVSampleFormat.AV_SAMPLE_FMT_FLT, outRate, 0, null);
                 if (gainSwr == null || ffmpeg.swr_init(gainSwr) < 0)
-                    throw new InvalidOperationException("增益级初始化失败");
+                    throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", "swr_init/gain"));
             }
 
-            feeder = new FrameFeeder(encCtx, ofmtCtx, outStream, pkt);
+            feeder = new AudioFrameFeeder(encCtx, ofmtCtx, outStream);
             if (enhance)
             {
                 var ownedProcessor = upsampler!;
@@ -357,9 +337,20 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 ct.ThrowIfCancellationRequested();
                 if (pkt->stream_index == streamIndex)
                 {
-                    ffmpeg.avcodec_send_packet(decCtx, pkt);
-                    while (ffmpeg.avcodec_receive_frame(decCtx, decFrame) >= 0)
+                    FfmpegFile.CheckPacket(pkt);
+                    int sent = ffmpeg.avcodec_send_packet(decCtx, pkt);
+                    // 直接拼接的 MP3 在段间带有第二个 ID3 头，解复用器可能把它交给音频解码器。
+                    // 只允许跳过这个非音频包，其他解码失败必须反馈给调用者。
+                    if (sent == ffmpeg.AVERROR_INVALIDDATA && decCtx->codec_id == AVCodecID.AV_CODEC_ID_MP3
+                        && pkt->size >= 10 && new ReadOnlySpan<byte>(pkt->data, pkt->size).StartsWith("ID3"u8))
                     {
+                        ffmpeg.av_packet_unref(pkt);
+                        continue;
+                    }
+                    FfmpegFile.Check(sent, "avcodec_send_packet/audio");
+                    while (FfmpegFile.Received(ffmpeg.avcodec_receive_frame(decCtx, decFrame), "avcodec_receive_frame/audio"))
+                    {
+                        FfmpegFile.CheckFrame(decFrame);
                         if (!SwrMatchesFrame(decFrame)) RebuildSwr(ref swr, encCtx, decFrame);
                         ConvertFrame(decFrame, swr, gainSwr, gainFrame, swrFrame,
                             applyGain, gainLinear, primaryFmt, encFmt, processingRate, &encCtx->ch_layout,
@@ -370,13 +361,13 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 }
                 ffmpeg.av_packet_unref(pkt);
             }
-            if (ret < 0 && ret != ffmpeg.AVERROR_EOF && ret != -11 /*EAGAIN*/)
-                throw FFmpegNative.CreateException(ret, $"读取输入失败: {inputPath}");
+            FfmpegFile.CheckRead(ret, inFmt, ct);
 
             // 冲洗解码器
-            ffmpeg.avcodec_send_packet(decCtx, null);
-            while (ffmpeg.avcodec_receive_frame(decCtx, decFrame) >= 0)
+            FfmpegFile.Check(ffmpeg.avcodec_send_packet(decCtx, null), "avcodec_send_packet/audio/flush");
+            while (FfmpegFile.Received(ffmpeg.avcodec_receive_frame(decCtx, decFrame), "avcodec_receive_frame/audio/flush"))
             {
+                FfmpegFile.CheckFrame(decFrame);
                 if (!SwrMatchesFrame(decFrame)) RebuildSwr(ref swr, encCtx, decFrame);
                 ConvertFrame(decFrame, swr, gainSwr, gainFrame, swrFrame,
                     applyGain, gainLinear, primaryFmt, encFmt, processingRate, &encCtx->ch_layout,
@@ -392,17 +383,10 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
             enhancement?.Finish();
             feeder.Flush();
 
-            // 冲洗编码器并写出剩余包
-            ffmpeg.avcodec_send_frame(encCtx, null);
-            while (ffmpeg.avcodec_receive_packet(encCtx, pkt) >= 0)
-            {
-                WritePacket(pkt, ofmtCtx, outStream, outRate);
-            }
-
-            ffmpeg.av_write_trailer(ofmtCtx);
-            progress?.Report(1.0);
-            _logger.LogInformation("Audio convert done: {Input} -> {Output} ({Codec}, {Rate} Hz)",
-                inputPath, outputPath, encCodecId, outRate);
+            ct.ThrowIfCancellationRequested();
+            if (samplesWritten == 0 || !feeder.HasPackets)
+                throw new InvalidOperationException(LocalizationRegistry.Get("AudioTranscode.Msg_NoAudioStream"));
+            FfmpegFile.Finish(ofmtCtx);
         }
         finally
         {
@@ -427,7 +411,6 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                         ffmpeg.avformat_free_context(ofmtCtx);
                     }
                     if (decCtx != null) ffmpeg.avcodec_free_context(&decCtx);
-                    if (inFmt != null) ffmpeg.avformat_close_input(&inFmt);
                 }
             }
         }
@@ -531,7 +514,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
                 encFmt = AVSampleFormat.AV_SAMPLE_FMT_S16;
                 return;
             default:
-                throw new InvalidOperationException($"不支持的输出格式: {o.Format}");
+                throw new InvalidOperationException(LocalizationRegistry.Get("Common.Msg_FfmpegFailed", $"avformat_alloc_output_context2/{o.Format}"));
         }
     }
 
@@ -609,6 +592,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
     private static AVStream* CreateAttachedPicStream(AVFormatContext* ofmtCtx, byte[] cover)
     {
         AVStream* picStream = ffmpeg.avformat_new_stream(ofmtCtx, null);
+        if (picStream == null) throw new OutOfMemoryException();
         picStream->disposition = ffmpeg.AV_DISPOSITION_ATTACHED_PIC;
         picStream->codecpar->codec_type = AVMediaType.AVMEDIA_TYPE_VIDEO;
         picStream->codecpar->codec_id = DetectImageCodec(cover);
@@ -625,14 +609,14 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
         AVPacket* pkt = ffmpeg.av_packet_alloc();
         try
         {
-            byte* buf = (byte*)ffmpeg.av_malloc((ulong)cover.Length);
-            System.Runtime.InteropServices.Marshal.Copy(cover, 0, (IntPtr)buf, cover.Length);
-            ffmpeg.av_packet_from_data(pkt, buf, cover.Length);
+            if (pkt == null) throw new OutOfMemoryException();
+            FfmpegFile.Check(ffmpeg.av_new_packet(pkt, cover.Length), "av_new_packet");
+            cover.AsSpan().CopyTo(new Span<byte>(pkt->data, cover.Length));
             pkt->stream_index = picStream->index;
             pkt->pts = 0;
             pkt->dts = 0;
             ffmpeg.av_packet_rescale_ts(pkt, new AVRational { num = 1, den = 1000 }, picStream->time_base);
-            ffmpeg.av_write_frame(ofmtCtx, pkt);
+            FfmpegFile.Check(ffmpeg.av_write_frame(ofmtCtx, pkt), "av_write_frame/cover");
             ffmpeg.av_packet_unref(pkt);
         }
         finally
@@ -704,11 +688,11 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
 
     private static void ConvertFrame(AVFrame* decFrame, SwrContext* swr, SwrContext* gainSwr, AVFrame* gainFrame,
         AVFrame* swrFrame, bool applyGain, double gainLinear, AVSampleFormat primaryFmt, AVSampleFormat encFmt,
-        int outRate, AVChannelLayout* outLayout, FrameFeeder feeder, ref long samplesWritten, EnhancementFeeder? enhancement = null)
+        int outRate, AVChannelLayout* outLayout, AudioFrameFeeder feeder, ref long samplesWritten, EnhancementFeeder? enhancement = null)
     {
         PrepareFrame(swrFrame, primaryFmt, outRate, outLayout);
         int ret = ffmpeg.swr_convert_frame(swr, swrFrame, decFrame);
-        if (ret < 0) throw FFmpegNative.CreateException(ret, "重采样失败");
+        FfmpegFile.Check(ret, "swr_convert_frame");
         if (swrFrame->nb_samples == 0) return;
 
         samplesWritten += swrFrame->nb_samples;
@@ -719,7 +703,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
             ApplyGain(swrFrame, gainLinear); // 浮点域施加增益
             PrepareFrame(gainFrame, encFmt, outRate, outLayout);
             ret = ffmpeg.swr_convert_frame(gainSwr, gainFrame, swrFrame);
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "增益级转换失败");
+            FfmpegFile.Check(ret, "swr_convert_frame/gain");
             if (gainFrame->nb_samples > 0) feeder.Push(gainFrame);
         }
         else
@@ -731,34 +715,37 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
 
     private static void FlushSwr(SwrContext* swr, SwrContext* gainSwr, AVFrame* gainFrame, AVFrame* swrFrame,
         bool applyGain, double gainLinear, AVSampleFormat primaryFmt, AVSampleFormat encFmt,
-        int outRate, AVChannelLayout* outLayout, FrameFeeder feeder, ref long samplesWritten, EnhancementFeeder? enhancement = null)
+        int outRate, AVChannelLayout* outLayout, AudioFrameFeeder feeder, ref long samplesWritten, EnhancementFeeder? enhancement = null)
     {
         while (true)
         {
             PrepareFrame(swrFrame, primaryFmt, outRate, outLayout);
             int ret = ffmpeg.swr_convert_frame(swr, swrFrame, null);
-            if (ret < 0 || swrFrame->nb_samples == 0) break;
+            FfmpegFile.Check(ret, "swr_convert_frame/flush");
+            if (swrFrame->nb_samples == 0) break;
 
             samplesWritten += swrFrame->nb_samples;
             if (enhancement is not null) { enhancement.Push(swrFrame); continue; }
             if (gainSwr != null)
             {
                 ApplyGain(swrFrame, gainLinear);
-                while (true)
-                {
-                    PrepareFrame(gainFrame, encFmt, outRate, outLayout);
-                    ret = ffmpeg.swr_convert_frame(gainSwr, gainFrame, swrFrame);
-                    if (ret < 0 || gainFrame->nb_samples == 0) break;
-                    feeder.Push(gainFrame);
-                    if (ffmpeg.swr_get_out_samples(gainSwr, 0) <= 0) break;
-                }
+                PrepareFrame(gainFrame, encFmt, outRate, outLayout);
+                FfmpegFile.Check(ffmpeg.swr_convert_frame(gainSwr, gainFrame, swrFrame), "swr_convert_frame/gain");
+                if (gainFrame->nb_samples > 0) feeder.Push(gainFrame);
             }
             else
             {
                 if (applyGain) ApplyGain(swrFrame, gainLinear);
                 feeder.Push(swrFrame);
             }
-            if (ffmpeg.swr_get_out_samples(swr, 0) <= 0) break;
+        }
+        if (gainSwr == null || enhancement != null) return;
+        while (true)
+        {
+            PrepareFrame(gainFrame, encFmt, outRate, outLayout);
+            FfmpegFile.Check(ffmpeg.swr_convert_frame(gainSwr, gainFrame, null), "swr_convert_frame/gain/flush");
+            if (gainFrame->nb_samples == 0) break;
+            feeder.Push(gainFrame);
         }
     }
 
@@ -768,7 +755,7 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
         ffmpeg.av_frame_unref(frame);
         frame->format = (int)fmt;
         frame->sample_rate = outRate;
-        ffmpeg.av_channel_layout_copy(&frame->ch_layout, outLayout);
+        FfmpegFile.Check(ffmpeg.av_channel_layout_copy(&frame->ch_layout, outLayout), "av_channel_layout_copy");
     }
 
     private static void ApplyGain(AVFrame* frame, double linear)
@@ -783,20 +770,10 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
         {
             for (int ch = 0; ch < frame->ch_layout.nb_channels; ch++)
             {
-                float* p = (float*)frame->data[(uint)ch];
+                float* p = (float*)frame->extended_data[ch];
                 for (int i = 0; i < frame->nb_samples; i++) p[i] = (float)(p[i] * linear);
             }
         }
-    }
-
-    private static void WritePacket(AVPacket* pkt, AVFormatContext* ofmtCtx, AVStream* stream, int encRate)
-    {
-        ffmpeg.av_packet_rescale_ts(pkt,
-            new AVRational { num = 1, den = encRate },
-            stream->time_base);
-        pkt->stream_index = stream->index;
-        ffmpeg.av_interleaved_write_frame(ofmtCtx, pkt);
-        ffmpeg.av_packet_unref(pkt);
     }
 
     private static void ReportProgress(IProgress<double>? progress, double totalSeconds, long samplesWritten,
@@ -804,8 +781,8 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
     {
         if (progress == null) return;
         if (totalSeconds <= 0) return;
-        double p = Math.Clamp(samplesWritten / (double)outRate / totalSeconds, 0, 1);
-        if (p - lastReported >= 0.01 || p >= 1.0)
+        double p = Math.Clamp(samplesWritten / (double)outRate / totalSeconds, 0, 0.99);
+        if (p - lastReported >= 0.01)
         {
             lastReported = p;
             progress.Report(p);
@@ -833,69 +810,6 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
         _ => 2,        // ~96k
     };
 
-    /// <summary>把采样率对齐到编码器支持表中最接近的一档；编码器未声明则原样返回。</summary>
-    private static int SnapRateToEncoder(AVCodecContext* encCtx, AVCodec* encoder, int rate)
-    {
-        void* cfg = null;
-        int count = 0;
-        int ret = ffmpeg.avcodec_get_supported_config(encCtx, encoder,
-            AVCodecConfig.AV_CODEC_CONFIG_SAMPLE_RATE, 0, &cfg, &count);
-        if (ret < 0 || cfg == null || count <= 0) return rate;
-        int* rates = (int*)cfg;
-        int best = 0, bestDiff = int.MaxValue;
-        for (int i = 0; i < count; i++)
-        {
-            int diff = Math.Abs(rates[i] - rate);
-            if (diff < bestDiff)
-            {
-                bestDiff = diff;
-                best = rates[i];
-            }
-        }
-        return best != 0 ? best : rate;
-    }
-
-    /// <summary>所选采样格式不在编码器支持表时改用其首选格式（如构建差异导致的 s16/fltp 变化）。</summary>
-    private static AVSampleFormat AlignSampleFormat(AVCodecContext* encCtx, AVCodec* encoder, AVSampleFormat want)
-    {
-        void* cfg = null;
-        int count = 0;
-        int ret = ffmpeg.avcodec_get_supported_config(encCtx, encoder,
-            AVCodecConfig.AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, &cfg, &count);
-        if (ret < 0 || cfg == null || count <= 0) return want;
-        AVSampleFormat* fmts = (AVSampleFormat*)cfg;
-        for (int i = 0; i < count; i++)
-            if (fmts[i] == want) return want;
-        return fmts[0];
-    }
-
-    // 优先使用当前布局或同声道数布局；不支持多声道的编码器（如 MP3）回退到立体声/单声道，
-    // 由 swresample 实际下混，不能只改输入帧的标签。
-    private static void SelectEncoderChannelLayout(AVCodecContext* encCtx, AVCodec* encoder)
-    {
-        void* config = null;
-        int count = 0;
-        int ret = ffmpeg.avcodec_get_supported_config(encCtx, encoder,
-            AVCodecConfig.AV_CODEC_CONFIG_CHANNEL_LAYOUT, 0, &config, &count);
-        if (ret < 0 || config == null || count <= 0) return;
-        AVChannelLayout* layouts = (AVChannelLayout*)config;
-        AVChannelLayout* selected = null;
-        int channels = encCtx->ch_layout.nb_channels;
-        for (int i = 0; i < count; i++)
-        {
-            if (ffmpeg.av_channel_layout_compare(&encCtx->ch_layout, &layouts[i]) == 0) return;
-            int candidateChannels = layouts[i].nb_channels;
-            if (candidateChannels == channels ||
-                (candidateChannels <= Math.Min(2, channels) &&
-                 (selected == null || candidateChannels > selected->nb_channels)))
-                selected = &layouts[i];
-        }
-        if (selected == null) throw new InvalidOperationException($"编码器不支持 {channels} 声道且没有兼容的下混布局");
-        ffmpeg.av_channel_layout_uninit(&encCtx->ch_layout);
-        ret = ffmpeg.av_channel_layout_copy(&encCtx->ch_layout, selected);
-        if (ret < 0) throw FFmpegNative.CreateException(ret, "设置编码器声道布局失败");
-    }
-
     /// <summary>源位深：优先解码器 bits_per_raw_sample（FLAC/DSD 容器会给出），其次按编码器推断；DSD 恒为 1。</summary>
     private static int DetectBitDepth(AVCodecContext* decCtx, bool isDsd)
     {
@@ -911,136 +825,5 @@ public sealed unsafe partial class AudioConvertService : IAudioConvertService
             AVCodecID.AV_CODEC_ID_PCM_F64LE or AVCodecID.AV_CODEC_ID_PCM_F64BE => 64,
             _ => 0,
         };
-    }
-
-    /// <summary>固定 frame_size 编码器（如 libopus 960 采样）的分帧供料器，每帧送编后立即取包写出。</summary>
-    private sealed unsafe class FrameFeeder : IDisposable
-    {
-        private readonly AVCodecContext* _encCtx;
-        private readonly AVFormatContext* _ofmt;
-        private readonly AVStream* _stream;
-        private readonly AVPacket* _pkt;
-        private readonly AVFrame* _frame;
-        private readonly bool _planar;
-        private readonly int _bytesPerSample;
-        private readonly int _channels;
-        private readonly int _capacity;
-        private int _filled;
-        private long _nextPts;
-
-        public FrameFeeder(AVCodecContext* encCtx, AVFormatContext* ofmt, AVStream* stream, AVPacket* pkt)
-        {
-            _encCtx = encCtx;
-            _ofmt = ofmt;
-            _stream = stream;
-            _pkt = pkt;
-            _capacity = encCtx->frame_size > 0 ? encCtx->frame_size : 0;
-            _bytesPerSample = ffmpeg.av_get_bytes_per_sample(encCtx->sample_fmt);
-            _channels = encCtx->ch_layout.nb_channels;
-            _planar = ffmpeg.av_sample_fmt_is_planar(encCtx->sample_fmt) != 0;
-
-            _frame = ffmpeg.av_frame_alloc();
-            _frame->format = (int)encCtx->sample_fmt;
-            _frame->sample_rate = encCtx->sample_rate;
-            ffmpeg.av_channel_layout_copy(&_frame->ch_layout, &encCtx->ch_layout);
-            _frame->nb_samples = _capacity > 0 ? _capacity : 1152;
-            if (ffmpeg.av_frame_get_buffer(_frame, 0) < 0)
-                throw new InvalidOperationException("编码帧缓冲分配失败");
-        }
-
-        public void Push(AVFrame* src)
-        {
-            if (_capacity == 0)
-            {
-                // 编码器接受任意帧长（lame/vorbis/pcm/flac），直通
-                src->pts = _nextPts;
-                _nextPts += src->nb_samples;
-                Send(src);
-                return;
-            }
-            int srcOffset = 0;
-            while (srcOffset < src->nb_samples)
-            {
-                int copy = Math.Min(src->nb_samples - srcOffset, _capacity - _filled);
-                CopySamples(src, srcOffset, _filled, copy);
-                _filled += copy;
-                srcOffset += copy;
-                if (_filled == _capacity)
-                {
-                    _frame->nb_samples = _capacity;
-                    _frame->pts = _nextPts;
-                    _nextPts += _capacity;
-                    Send(_frame);
-                    ReallocFrame();
-                }
-            }
-        }
-
-        public void Flush()
-        {
-            if (_capacity > 0 && _filled > 0)
-            {
-                _frame->nb_samples = _filled;
-                _frame->pts = _nextPts;
-                Send(_frame);
-                ReallocFrame();
-            }
-        }
-
-        private void Send(AVFrame* frame)
-        {
-            int ret = ffmpeg.avcodec_send_frame(_encCtx, frame);
-            if (ret < 0) throw FFmpegNative.CreateException(ret, "编码失败");
-            while (ffmpeg.avcodec_receive_packet(_encCtx, _pkt) >= 0)
-            {
-                ffmpeg.av_packet_rescale_ts(_pkt,
-                    new AVRational { num = 1, den = _encCtx->sample_rate },
-                    _stream->time_base);
-                _pkt->stream_index = _stream->index;
-                ffmpeg.av_interleaved_write_frame(_ofmt, _pkt);
-                ffmpeg.av_packet_unref(_pkt);
-            }
-        }
-
-        private void ReallocFrame()
-        {
-            ffmpeg.av_frame_unref(_frame);
-            _frame->format = (int)_encCtx->sample_fmt;
-            _frame->sample_rate = _encCtx->sample_rate;
-            ffmpeg.av_channel_layout_copy(&_frame->ch_layout, &_encCtx->ch_layout);
-            _frame->nb_samples = _capacity > 0 ? _capacity : 1152;
-            if (ffmpeg.av_frame_get_buffer(_frame, 0) < 0)
-                throw new InvalidOperationException("编码帧缓冲分配失败");
-            _filled = 0;
-        }
-
-        private void CopySamples(AVFrame* src, int srcStart, int dstStart, int count)
-        {
-            if (_planar)
-            {
-                for (int ch = 0; ch < _channels; ch++)
-                {
-                    Buffer.MemoryCopy(
-                        src->extended_data[ch] + (long)srcStart * _bytesPerSample,
-                        _frame->data[(uint)ch] + (long)dstStart * _bytesPerSample,
-                        (long)count * _bytesPerSample,
-                        (long)count * _bytesPerSample);
-                }
-            }
-            else
-            {
-                Buffer.MemoryCopy(
-                    src->extended_data[0] + (long)srcStart * _channels * _bytesPerSample,
-                    _frame->data[0] + (long)dstStart * _channels * _bytesPerSample,
-                    (long)count * _channels * _bytesPerSample,
-                    (long)count * _channels * _bytesPerSample);
-            }
-        }
-
-        public void Dispose()
-        {
-            AVFrame* f = _frame;
-            ffmpeg.av_frame_free(&f);
-        }
     }
 }

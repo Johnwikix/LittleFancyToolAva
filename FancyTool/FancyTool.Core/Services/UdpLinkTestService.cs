@@ -6,464 +6,255 @@ using System.Net.Sockets;
 namespace FancyToolAva.Services;
 
 /// <summary>
-/// UDP 链路带宽 / 丢包率测试：独立于 <see cref="UdpService"/> 使用专属 Socket。
-/// 发送端按序号发送 DATA 包，结束时发送 FIN（声明总数）并等待对端 FIN-ACK；
-/// 接收端按魔数过滤流量、按序号统计收包，收到 FIN 后再收一小段尾巴包，
-/// 将「接收包数 / 字节 / 最大序号」回传给发送端，两端都能看到丢包率。
+/// 独立的 UDP 链路测试。只统计首个有效发送端的数据，按序号去重；
+/// 收到 FIN 后在固定窗口内接纳乱序包，再向该发送端回传统计。
 /// </summary>
-public sealed class UdpLinkTestService : IDisposable
+public sealed class UdpLinkTestService : ILinkTestService
 {
     private readonly ILogger<UdpLinkTestService> _logger;
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private CancellationTokenSource? _cts;
-    private Task? _runTask;
-    private Socket? _socket;
-    private int _running;
-    private bool _disposed;
+    private readonly LinkTestLifetime _lifetime;
 
-    public bool IsRunning => Volatile.Read(ref _running) != 0;
-
-    /// <summary>阶段变化（后台线程触发）。</summary>
+    public bool IsRunning => _lifetime.IsRunning;
     public event Action<LinkTestPhase>? PhaseChanged;
-    /// <summary>周期统计快照，约 250ms 一次（后台线程触发）。</summary>
     public event Action<LinkTestSnapshot>? SnapshotUpdated;
-    /// <summary>一次测试结束（正常完成或被中止；后台线程触发）。</summary>
     public event Action<LinkTestSummary>? Completed;
-    /// <summary>启动/链路错误，携带已本地化的消息（后台线程触发）。</summary>
     public event Action<string>? Failed;
 
     public UdpLinkTestService(ILogger<UdpLinkTestService> logger)
     {
         _logger = logger;
-        _logger.LogInformation("UdpLinkTestService created");
+        _lifetime = new LinkTestLifetime(logger, summary => Completed?.Invoke(summary));
     }
 
-    /// <summary>
-    /// 启动接收端：绑定同步完成，失败直接抛出给调用方；
-    /// 收包循环在后台运行，收到 FIN、静默超时或被停止时发布 <see cref="Completed"/>。
-    /// </summary>
-    public async Task StartReceiverAsync(string bindAddress, int port)
+    public Task StartReceiverAsync(string bindAddress, int port) => _lifetime.StartAsync(() =>
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        await _gate.WaitAsync().ConfigureAwait(false);
+        var endpoint = new IPEndPoint(BindEndpoint.RequireAddress(bindAddress), port);
+        var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
-            {
-                Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_Busy"));
-                return;
-            }
+            socket.ReceiveBufferSize = LinkTestUdpProtocol.ReceiveBufferBytes;
+            socket.Bind(endpoint);
+            return ct => RunReceiverAsync(socket, ct);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    });
 
-            var ip = IPAddress.TryParse(bindAddress, out var parsed) ? parsed : IPAddress.Any;
-            var socket = new Socket(ip.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+    public Task StartSenderAsync(string targetAddress, int port, LinkTestOptions options) => _lifetime.StartAsync(() =>
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var endpoint = new IPEndPoint(BindEndpoint.RequireAddress(targetAddress), port);
+        return ct => RunSenderAsync(endpoint, options, ct);
+    });
+
+    public Task StopAsync() => _lifetime.StopAsync();
+
+    private async Task<LinkTestSummary> RunReceiverAsync(Socket socket, CancellationToken ct)
+    {
+        var tracker = new LinkTestSnapshotTracker();
+        var received = new LinkTestSequenceWindow();
+        long maxSeq = -1;
+        long declared = -1;
+        bool finished = false;
+        using (socket)
+        using (ct.Register(static state => ((Socket)state!).Dispose(), socket))
+        {
             try
             {
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                socket.ReceiveBufferSize = LinkTestUdpProtocol.ReceiveBufferBytes;
-                socket.Bind(new IPEndPoint(ip, port));
-            }
-            catch (Exception ex)
-            {
-                socket.Dispose();
-                Interlocked.Exchange(ref _running, 0);
-                _logger.LogError(ex, "UDP link test bind failed: {Address}:{Port}", ip, port);
-                throw;
-            }
-
-            var cts = new CancellationTokenSource();
-            _cts = cts;
-            Volatile.Write(ref _socket, socket);
-            _runTask = Task.Run(() => RunReceiverAsync(socket, cts.Token));
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    /// <summary>
-    /// 启动发送端：发送与 FIN-ACK 等待全部在后台执行，
-    /// 目标不可达等错误通过 <see cref="Failed"/> 报告。
-    /// </summary>
-    public async Task StartSenderAsync(string targetAddress, int port, LinkTestOptions options)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
-            {
-                Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_Busy"));
-                return;
-            }
-
-            var ip = IPAddress.TryParse(targetAddress, out var parsed) ? parsed : IPAddress.Loopback;
-            var endpoint = new IPEndPoint(ip, port);
-            var cts = new CancellationTokenSource();
-            _cts = cts;
-            _runTask = Task.Run(() => RunSenderAsync(endpoint, options, cts.Token));
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    /// <summary>停止当前测试并等待后台任务退出（最多 2 秒）。可重复调用。</summary>
-    public async Task StopAsync()
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            _cts?.Cancel();
-            SafeCloseSocket();
-            var task = _runTask;
-            if (task is not null)
-            {
-                try { await task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
-                catch (TimeoutException) { }
-                catch (OperationCanceledException) { }
-                catch (Exception ex) { _logger.LogDebug(ex, "UDP link test stop observed task fault"); }
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    /// <summary>空数据的已中止汇总：保证停止指令总有 Completed 回执，界面不会停留在「测试中」。</summary>
-    private static LinkTestSummary AbortedEmptySummary(bool isSender) => new()
-    {
-        Completed = false,
-        IsSender = isSender,
-        ExpectedPackets = -1,
-        LostPackets = -1,
-        LossRate = -1,
-    };
-
-    private async Task RunReceiverAsync(Socket socket, CancellationToken ct)
-    {
-        LinkTestSummary summary = AbortedEmptySummary(isSender: false);
-        try
-        {
-            using (socket)
-            using (ct.Register(() => SafeCloseSocket()))
-            {
-                SetPhase(LinkTestPhase.WaitingPeer);
+                PhaseChanged?.Invoke(LinkTestPhase.WaitingPeer);
                 socket.ReceiveTimeout = LinkTestUdpProtocol.ReceiveTimeoutMs;
-
                 var buffer = new byte[65_535];
-                EndPoint anyEp = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
-                var tracker = new LinkTestSnapshotTracker();
-                long maxSeq = -1;
-                long declaredTotal = -1;          // FIN 声明的发送总数
-                EndPoint? senderEp = null;
-                long lastPacketTicks = Stopwatch.GetTimestamp();
-                long startedTicks = lastPacketTicks;
-                long finDeadlineTicks = 0;
+                // 复用地址容器。仅锁定首个合法对端时创建一次 IPEndPoint。
+                EndPoint template = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork
+                    ? IPAddress.Any : IPAddress.IPv6Any, 0);
+                SocketAddress remote = template.Serialize();
+                SocketAddress? sender = null;
+                EndPoint? senderEndpoint = null;
+                long deadline = Environment.TickCount64 + LinkTestUdpProtocol.FirstPacketTimeoutMs;
 
                 while (!ct.IsCancellationRequested)
                 {
+                    long remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0) break;
+                    if (declared >= 0)
+                        socket.ReceiveTimeout = (int)Math.Min(remaining, LinkTestUdpProtocol.ReceiveTimeoutMs);
                     int n;
                     try
                     {
-                        EndPoint remote = anyEp; // ReceiveFrom 需要可写实例
-                        n = socket.ReceiveFrom(buffer, ref remote);
-                        lastPacketTicks = Stopwatch.GetTimestamp();
-                        if (senderEp is null && n >= LinkTestUdpProtocol.HeaderSize)
-                        {
-                            senderEp = remote; // 记住对端，用于回传 FIN-ACK
-                        }
+                        n = socket.ReceiveFrom(buffer, SocketFlags.None, remote);
                     }
-                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+                    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.TimedOut or SocketError.ConnectionReset)
                     {
-                        var idleMs = (Stopwatch.GetTimestamp() - lastPacketTicks) * 1000.0 / Stopwatch.Frequency;
-                        if (declaredTotal >= 0)
-                        {
-                            break; // FIN 尾巴时间已到（超时即可结束）
-                        }
-                        if (tracker.HasData && idleMs >= LinkTestUdpProtocol.IdleTimeoutMs)
-                        {
-                            break; // 有数据但等不到 FIN：静默超时结束
-                        }
-                        if (!tracker.HasData &&
-                            (Stopwatch.GetTimestamp() - startedTicks) * 1000.0 / Stopwatch.Frequency >= LinkTestUdpProtocol.FirstPacketTimeoutMs)
-                        {
-                            break; // 等不到首包
-                        }
-                        if (tracker.HasData && tracker.DueForSnapshot())
-                        {
+                        if (declared < 0 && tracker.DueForSnapshot())
                             SnapshotUpdated?.Invoke(tracker.Emit(LinkTestPhase.Transferring, -1));
-                        }
                         continue;
                     }
-                    catch (SocketException ex) when (
-                        ex.SocketErrorCode == SocketError.ConnectionReset ||
-                        ex.SocketErrorCode == SocketError.Interrupted ||
-                        ex.SocketErrorCode == SocketError.OperationAborted)
+                    if (sender is not null && !sender.Equals(remote)) continue;
+                    if (!LinkTestUdpProtocol.TryReadHeader(buffer.AsSpan(0, n), out byte kind, out long seq)) continue;
+                    if (kind == LinkTestUdpProtocol.FlagFinAck) continue;
+                    if (kind == LinkTestUdpProtocol.FlagFin)
                     {
-                        // Windows 上未连接 UDP socket 可能报 ConnectionReset（ICMP 端口不可达），忽略继续收
+                        if (n != LinkTestUdpProtocol.HeaderSize || declared >= 0 || seq <= maxSeq) continue;
+                    }
+                    else if (n is < LinkTestUdpProtocol.MinPacketSize or > LinkTestUdpProtocol.MaxPacketSize)
+                        continue;
+
+                    if (sender is null)
+                    {
+                        senderEndpoint = template.Create(remote);
+                        sender = senderEndpoint.Serialize();
+                        PhaseChanged?.Invoke(LinkTestPhase.Transferring);
+                    }
+
+                    if (kind == LinkTestUdpProtocol.FlagFin)
+                    {
+                        declared = seq;
+                        tracker.Stop();
+                        deadline = Environment.TickCount64 + LinkTestUdpProtocol.FinTailMs;
+                        PhaseChanged?.Invoke(LinkTestPhase.Finishing);
                         continue;
                     }
-                    catch (ObjectDisposedException)
-                    {
-                        break; // 停止测试时 Socket 被关闭
-                    }
+                    if (declared >= 0 && (seq >= declared || Environment.TickCount64 >= deadline)) continue;
+                    if (!received.TryAdd(seq)) continue;
 
-                    if (n < LinkTestUdpProtocol.HeaderSize ||
-                        !LinkTestUdpProtocol.TryReadHeader(buffer, out var flags, out var seq))
-                    {
-                        continue; // 非链路测试流量（魔数不符）：忽略，不影响与普通 UDP 调试共存
-                    }
-
-                    if (flags == LinkTestUdpProtocol.FlagFin)
-                    {
-                        declaredTotal = seq;
-                        finDeadlineTicks = Stopwatch.GetTimestamp() +
-                            (long)(LinkTestUdpProtocol.FinTailMs * (Stopwatch.Frequency / 1000.0));
-                        socket.ReceiveTimeout = Math.Min(LinkTestUdpProtocol.FinTailMs, LinkTestUdpProtocol.ReceiveTimeoutMs);
-                        continue;
-                    }
-                    if (flags == LinkTestUdpProtocol.FlagFinAck)
-                    {
-                        continue; // 接收端不应收到 FIN-ACK，忽略
-                    }
-
-                    // DATA
-                    if (declaredTotal >= 0 && Stopwatch.GetTimestamp() > finDeadlineTicks)
-                    {
-                        continue; // FIN 之后的迟到包不重复计数
-                    }
-                    tracker.Add(n, 1);
-                    if (seq > maxSeq) maxSeq = seq;
-                    if (tracker.DueForSnapshot())
-                    {
+                    if (declared < 0) deadline = Environment.TickCount64 + LinkTestUdpProtocol.IdleTimeoutMs;
+                    tracker.Add(n);
+                    maxSeq = Math.Max(maxSeq, seq);
+                    if (declared < 0 && tracker.DueForSnapshot())
                         SnapshotUpdated?.Invoke(tracker.Emit(LinkTestPhase.Transferring, -1));
-                    }
                 }
 
-                long expected = declaredTotal >= 0
-                    ? declaredTotal
-                    : (maxSeq >= 0 ? maxSeq + 1 : 0);
-                long lost = Math.Max(0, expected - tracker.TotalPackets);
-                double lossRate = expected > 0 ? (double)lost / expected : -1;
-
-                // 仅在收到 FIN（对端声明了总数）后回传统计：中止/静默超时结束时对端
-                // 还在发送，此刻的统计是过期快照，发送端若消费会得到错误的丢包率。
-                if (senderEp is not null && declaredTotal >= 0)
+                if (declared >= 0 && senderEndpoint is not null && !ct.IsCancellationRequested)
                 {
-                    TrySendFinAck(socket, senderEp, tracker.TotalPackets, tracker.TotalBytes, maxSeq);
+                    await SendFinAckAsync(socket, senderEndpoint, tracker.TotalPackets, tracker.TotalBytes, maxSeq, ct)
+                        .ConfigureAwait(false);
+                    finished = true;
                 }
-
-                summary = new LinkTestSummary
-                {
-                    TotalBytes = tracker.TotalBytes,
-                    TotalPackets = tracker.TotalPackets,
-                    ExpectedPackets = expected,
-                    LostPackets = expected > 0 ? lost : -1,
-                    LossRate = lossRate,
-                    ElapsedSec = tracker.ElapsedSec,
-                    AvgBps = tracker.AvgBps,
-                    Completed = declaredTotal >= 0 && !ct.IsCancellationRequested,
-                    IsSender = false,
-                    HasRemoteStats = false,
-                };
-
-                if (!tracker.HasData)
-                {
+                if (!tracker.HasData && !ct.IsCancellationRequested)
                     Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_NoData"));
-                }
+            }
+            catch (Exception) when (ct.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "UDP link test receiver error");
+                Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_ReceiveFail", ex.Message));
             }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
-        catch (Exception ex)
+
+        long lost = declared > 0 ? Math.Max(0, declared - tracker.TotalPackets) : -1;
+        return new LinkTestSummary
         {
-            _logger.LogError(ex, "UDP link test receiver error");
-            Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_ReceiveFail", ex.Message));
-        }
-        finally
-        {
-            SafeCloseSocket();
-            Volatile.Write(ref _socket, null);
-            _cts = null;
-            _runTask = null;
-            Interlocked.Exchange(ref _running, 0);
-            Completed?.Invoke(summary); // 每次运行必有回执：无数据时为空中止汇总
-        }
+            TotalBytes = tracker.TotalBytes,
+            TotalPackets = tracker.TotalPackets,
+            ExpectedPackets = declared,
+            LostPackets = lost,
+            LossRate = declared > 0 ? (double)lost / declared : -1,
+            ElapsedSec = tracker.ElapsedSec,
+            AvgBps = tracker.AvgBps,
+            Completed = finished && !ct.IsCancellationRequested,
+            IsSender = false
+        };
     }
 
-    private async Task RunSenderAsync(IPEndPoint endpoint, LinkTestOptions options, CancellationToken ct)
+    private async Task<LinkTestSummary> RunSenderAsync(IPEndPoint endpoint, LinkTestOptions options, CancellationToken ct)
     {
-        LinkTestSummary summary = AbortedEmptySummary(isSender: true);
+        var tracker = new LinkTestSnapshotTracker();
+        long remotePackets = -1;
+        bool finished = false;
         try
         {
-            var packetSize = Math.Clamp(options.ChunkSize, LinkTestUdpProtocol.MinPacketSize, LinkTestUdpProtocol.MaxPacketSize);
+            int packetSize = Math.Clamp(options.ChunkSize, LinkTestUdpProtocol.MinPacketSize, LinkTestUdpProtocol.MaxPacketSize);
             using var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-            using (ct.Register(() => SafeCloseSocket()))
+            socket.SendBufferSize = LinkTestUdpProtocol.ReceiveBufferBytes;
+            socket.Connect(endpoint);
+            PhaseChanged?.Invoke(LinkTestPhase.Transferring);
+            var packet = new byte[packetSize];
+            for (int i = LinkTestUdpProtocol.HeaderSize; i < packet.Length; i++)
+                packet[i] = (byte)i;
+
+            double durationTicks = Math.Max(1, options.DurationSec) * (double)Stopwatch.Frequency;
+            var pacer = new LinkTestRatePacer(options.RateLimitBps, durationTicks);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedTicks < durationTicks)
             {
-                socket.SendBufferSize = LinkTestUdpProtocol.ReceiveBufferBytes;
-                socket.Connect(endpoint);
-                Volatile.Write(ref _socket, socket);
-                SetPhase(LinkTestPhase.Transferring);
-
-                var packet = new byte[packetSize];
-                for (int i = LinkTestUdpProtocol.HeaderSize; i < packet.Length; i++)
-                {
-                    packet[i] = (byte)i; // 填充模式，便于抓包对账
-                }
-
-                var tracker = new LinkTestSnapshotTracker();
-                var sw = Stopwatch.StartNew();
-                var durationTicks = (long)Math.Max(1, options.DurationSec) * (double)Stopwatch.Frequency;
-                var pacing = new RatePacer(options.RateLimitBps);
-                long seq = 0;
-                bool completedNormally = false;
-                bool hasRemote = false;
-                long remotePackets = 0;
-
-                try
-                {
-                    while (!ct.IsCancellationRequested && sw.ElapsedTicks < durationTicks)
-                    {
-                        LinkTestUdpProtocol.WriteHeader(packet, LinkTestUdpProtocol.FlagData, seq);
-                        await socket.SendAsync(packet, ct).ConfigureAwait(false);
-                        tracker.Add(packet.Length, 1);
-                        seq++;
-
-                        if (tracker.DueForSnapshot())
-                        {
-                            SnapshotUpdated?.Invoke(tracker.Emit(LinkTestPhase.Transferring,
-                                Math.Clamp(sw.ElapsedTicks / durationTicks, 0, 1)));
-                        }
-
-                        if (!await pacing.PaceAsync(tracker.TotalBytes, sw.ElapsedTicks, ct).ConfigureAwait(false))
-                        {
-                            break; // 限速等待中被取消：按已发数据出中止汇总
-                        }
-                    }
-
-                    if (!ct.IsCancellationRequested)
-                    {
-                        // 发送 FIN（声明发送总数）
-                        SetPhase(LinkTestPhase.Finishing);
-                        var fin = new byte[LinkTestUdpProtocol.HeaderSize];
-                        LinkTestUdpProtocol.WriteHeader(fin, LinkTestUdpProtocol.FlagFin, seq);
-                        await socket.SendAsync(fin, ct).ConfigureAwait(false);
-
-                        // 等待对端 FIN-ACK（对端重复发送多个，取第一个即可）
-                        long remoteBytes = 0, remoteMaxSeq = 0;
-                        var ackBuffer = new byte[LinkTestUdpProtocol.FinAckPacketSize];
-                        var deadline = Stopwatch.GetTimestamp() +
-                            (long)(LinkTestUdpProtocol.FinAckTimeoutMs * (Stopwatch.Frequency / 1000.0));
-                        try
-                        {
-                            socket.ReceiveTimeout = LinkTestUdpProtocol.FinAckTimeoutMs;
-                            while (Stopwatch.GetTimestamp() < deadline && !ct.IsCancellationRequested)
-                            {
-                                int n = socket.Receive(ackBuffer);
-                                if (LinkTestUdpProtocol.TryReadFinAck(ackBuffer.AsSpan(0, n), out remotePackets, out remoteBytes, out remoteMaxSeq))
-                                {
-                                    hasRemote = true;
-                                    break;
-                                }
-                            }
-                        }
-                        catch (SocketException ex) when (
-                            ex.SocketErrorCode == SocketError.TimedOut ||
-                            ex.SocketErrorCode == SocketError.ConnectionReset ||
-                            ex.SocketErrorCode == SocketError.Interrupted ||
-                            ex.SocketErrorCode == SocketError.OperationAborted)
-                        {
-                            // 等待超时或 ICMP 端口不可达：按无对端统计处理
-                        }
-                        catch (ObjectDisposedException) { }
-
-                        completedNormally = true;
-                    }
-                }
-                catch (OperationCanceledException) { }
-                catch (ObjectDisposedException) { }
-
-                long sentPackets = seq;
-                long lostPackets = -1;
-                double lossRate = -1;
-                if (hasRemote)
-                {
-                    lostPackets = Math.Max(0, sentPackets - remotePackets);
-                    lossRate = sentPackets > 0 ? (double)lostPackets / sentPackets : -1;
-                }
-
-                summary = new LinkTestSummary
-                {
-                    TotalBytes = tracker.TotalBytes,
-                    TotalPackets = sentPackets,
-                    ExpectedPackets = sentPackets,
-                    LostPackets = lostPackets,
-                    LossRate = lossRate,
-                    ElapsedSec = tracker.ElapsedSec,
-                    AvgBps = tracker.AvgBps,
-                    Completed = completedNormally,
-                    IsSender = true,
-                    HasRemoteStats = hasRemote,
-                };
+                LinkTestUdpProtocol.WriteHeader(packet, LinkTestUdpProtocol.FlagData, tracker.TotalPackets);
+                int sent = await socket.SendAsync(packet, ct).ConfigureAwait(false);
+                tracker.Add(sent);
+                if (tracker.DueForSnapshot())
+                    SnapshotUpdated?.Invoke(tracker.Emit(LinkTestPhase.Transferring,
+                        Math.Clamp(sw.ElapsedTicks / durationTicks, 0, 1)));
+                await pacer.PaceAsync(tracker.TotalBytes, sw.ElapsedTicks, ct).ConfigureAwait(false);
             }
+
+            tracker.Stop();
+            PhaseChanged?.Invoke(LinkTestPhase.Finishing);
+            var fin = new byte[LinkTestUdpProtocol.HeaderSize];
+            LinkTestUdpProtocol.WriteHeader(fin, LinkTestUdpProtocol.FlagFin, tracker.TotalPackets);
+            await socket.SendAsync(fin, ct).ConfigureAwait(false);
+            remotePackets = await WaitForAckAsync(socket, tracker.TotalPackets, packetSize, ct).ConfigureAwait(false);
+            finished = true;
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (Exception) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "UDP link test sender error");
+            _logger.LogWarning(ex, "UDP link test sender error");
             Failed?.Invoke(LocalizationRegistry.Get("LinkTest.Msg_SendFail", ex.Message));
         }
-        finally
+
+        long lost = remotePackets < 0 ? -1 : tracker.TotalPackets - remotePackets;
+        return new LinkTestSummary
         {
-            SafeCloseSocket();
-            Volatile.Write(ref _socket, null);
-            _cts = null;
-            _runTask = null;
-            Interlocked.Exchange(ref _running, 0);
-            Completed?.Invoke(summary); // 每次运行必有回执：无数据时为空中止汇总
-        }
+            TotalBytes = tracker.TotalBytes,
+            TotalPackets = tracker.TotalPackets,
+            ExpectedPackets = tracker.TotalPackets,
+            LostPackets = lost,
+            LossRate = lost >= 0 && tracker.TotalPackets > 0 ? (double)lost / tracker.TotalPackets : -1,
+            ElapsedSec = tracker.ElapsedSec,
+            AvgBps = tracker.AvgBps,
+            Completed = finished && !ct.IsCancellationRequested,
+            IsSender = true,
+            HasRemoteStats = remotePackets >= 0
+        };
     }
 
-    private static void TrySendFinAck(Socket socket, EndPoint target, long receivedPackets, long receivedBytes, long maxSeq)
+    private static async Task<long> WaitForAckAsync(Socket socket, long sentPackets, int packetSize, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(LinkTestUdpProtocol.FinAckTimeoutMs);
+        var buffer = new byte[65_535];
+        try
+        {
+            while (true)
+            {
+                int n = await socket.ReceiveAsync(buffer, timeout.Token).ConfigureAwait(false);
+                if (n != LinkTestUdpProtocol.FinAckPacketSize ||
+                    !LinkTestUdpProtocol.TryReadFinAck(buffer.AsSpan(0, n), out long packets, out long bytes, out long maxSeq))
+                    continue;
+                if (packets >= 0 && packets <= sentPackets && bytes == packets * packetSize &&
+                    maxSeq < sentPackets && (packets == 0 ? maxSeq == -1 : maxSeq >= packets - 1))
+                    return packets;
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.TimedOut or SocketError.ConnectionReset
+            or SocketError.ConnectionRefused) { }
+        return -1;
+    }
+
+    private static async Task SendFinAckAsync(Socket socket, EndPoint target, long packets, long bytes, long maxSeq, CancellationToken ct)
     {
         var ack = new byte[LinkTestUdpProtocol.FinAckPacketSize];
-        LinkTestUdpProtocol.WriteFinAck(ack, receivedPackets, receivedBytes, maxSeq);
+        LinkTestUdpProtocol.WriteFinAck(ack, packets, bytes, maxSeq);
         for (int i = 0; i < LinkTestUdpProtocol.FinAckRepeatCount; i++)
         {
-            try
-            {
-                socket.SendTo(ack, target);
-            }
-            catch (Exception)
-            {
-                // 回传失败不影响本端汇总
-            }
-            if (i < LinkTestUdpProtocol.FinAckRepeatCount - 1)
-            {
-                Thread.Sleep(LinkTestUdpProtocol.FinAckRepeatIntervalMs);
-            }
+            if (i > 0) await Task.Delay(LinkTestUdpProtocol.FinAckRepeatIntervalMs, ct).ConfigureAwait(false);
+            try { await socket.SendToAsync(ack, SocketFlags.None, target, ct).ConfigureAwait(false); }
+            catch (SocketException) { /* 对端已退出不影响本端汇总。 */ }
         }
     }
 
-    private void SetPhase(LinkTestPhase phase) => PhaseChanged?.Invoke(phase);
-
-    private void SafeCloseSocket()
-    {
-        try { Volatile.Read(ref _socket)?.Close(); }
-        catch (Exception ex) { _logger.LogDebug(ex, "UDP link test socket close error"); }
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        try { StopAsync().GetAwaiter().GetResult(); }
-        catch (Exception ex) { _logger.LogWarning(ex, "UdpLinkTestService dispose stop error"); }
-        _gate.Dispose();
-        _logger.LogInformation("UdpLinkTestService disposed");
-    }
+    public void Dispose() => _lifetime.Dispose();
 }

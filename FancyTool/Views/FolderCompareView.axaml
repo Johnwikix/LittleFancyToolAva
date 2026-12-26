@@ -1,4 +1,4 @@
-﻿<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FancyToolAva.ViewModels"
              xmlns:controls="using:FancyToolAva.Views.Controls"
@@ -12,63 +12,73 @@
     <Grid RowDefinitions="Auto,*,Auto" Margin="{StaticResource PageMargin}">
         <controls:ToolPageHeader Grid.Row="0" Title="{lan:I18n FolderCompare.Title}" Subtitle="{lan:I18n FolderCompare.Subtitle}" />
         <Grid Grid.Row="1" ColumnDefinitions="*,16,*" Margin="0,16,0,0">
-            <Grid Grid.Column="0" RowDefinitions="Auto,16,Auto,16,*">
-                <Border Grid.Row="0" Classes="ToolCard">
-                    <StackPanel Classes="ToolCardContent">
-                        <TextBlock Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Folders}" />
-                        <StackPanel Classes="FormRow">
-                            <TextBlock Classes="FieldLabel" Text="{lan:I18n FolderCompare.Label_Source}" />
-                            <Grid ColumnDefinitions="*,8,Auto">
-                                <TextBox Grid.Column="0" Text="{Binding SourceFolder}" IsReadOnly="True" />
-                                <Button Grid.Column="2" Command="{Binding SelectSourceFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
-                            </Grid>
+            <ScrollViewer Grid.Column="0">
+                <StackPanel Spacing="{StaticResource CardSpacing}">
+                    <Border Classes="ToolCard" IsEnabled="{Binding !IsComparing}">
+                        <StackPanel Classes="ToolCardContent">
+                            <TextBlock Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Folders}" />
+                            <StackPanel Classes="FormRow">
+                                <TextBlock Classes="FieldLabel" Text="{lan:I18n FolderCompare.Label_Source}" />
+                                <Grid ColumnDefinitions="*,8,Auto">
+                                    <TextBox Grid.Column="0" Text="{Binding SourceFolder}" IsReadOnly="True" ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <Button Grid.Column="2" Command="{Binding SelectSourceFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
+                                </Grid>
+                            </StackPanel>
+                            <StackPanel Classes="FormRow">
+                                <TextBlock Classes="FieldLabel" Text="{lan:I18n FolderCompare.Label_Target}" />
+                                <Grid ColumnDefinitions="*,8,Auto">
+                                    <TextBox Grid.Column="0" Text="{Binding TargetFolder}" IsReadOnly="True" ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    <Button Grid.Column="2" Command="{Binding SelectTargetFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
+                                </Grid>
+                            </StackPanel>
+                            <WrapPanel Orientation="Horizontal" ItemSpacing="16">
+                                <CheckBox Content="{lan:I18n FolderCompare.Option_Hash}" IsChecked="{Binding UseHashComparison}" />
+                                <CheckBox Content="{lan:I18n FolderCompare.Option_MusicTitle}" IsChecked="{Binding UseMusicTitleComparison}" />
+                            </WrapPanel>
                         </StackPanel>
-                        <StackPanel Classes="FormRow">
-                            <TextBlock Classes="FieldLabel" Text="{lan:I18n FolderCompare.Label_Target}" />
-                            <Grid ColumnDefinitions="*,8,Auto">
-                                <TextBox Grid.Column="0" Text="{Binding TargetFolder}" IsReadOnly="True" />
-                                <Button Grid.Column="2" Command="{Binding SelectTargetFolderCommand}" Content="{lan:I18n Common.Button_Select}" />
-                            </Grid>
+                    </Border>
+                    <Border Classes="ToolCard">
+                        <StackPanel Spacing="{StaticResource StackSpacing}">
+                            <TextBlock Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Status}" />
+                            <ProgressBar IsVisible="{Binding IsComparing}" Value="{Binding ProgressValue}"
+                                         Minimum="0" Maximum="1" Height="6" />
+                            <TextBlock TextWrapping="Wrap" Text="{Binding StatusText}" AutomationProperties.LiveSetting="Polite" />
+                            <TextBlock Classes="Caption" TextWrapping="Wrap" Text="{lan:I18n FolderCompare.Tip_Content}" />
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal" Spacing="16">
-                            <CheckBox Content="{lan:I18n FolderCompare.Option_Hash}" IsChecked="{Binding UseHashComparison}" />
-                            <CheckBox Content="{lan:I18n FolderCompare.Option_MusicTitle}" IsChecked="{Binding UseMusicTitleComparison}" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-                <Border Grid.Row="2" Classes="ToolCard" IsVisible="{Binding IsComparing}">
-                    <StackPanel Classes="ToolCardContent">
-                        <TextBlock Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Progress}" />
-                        <ProgressBar Value="{Binding ProgressValue}" Minimum="0" Maximum="1" Height="8" />
-                        <TextBlock Text="{Binding StatusText}" Classes="Caption" />
-                    </StackPanel>
-                </Border>
-                <Border Grid.Row="4" Classes="ToolCard" Padding="0">
-                    <Grid RowDefinitions="Auto,*">
-                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,12,16,8">
-                            <TextBlock Classes="SectionHeader" Grid.Column="0" Text="{lan:I18n FolderCompare.Group_Status}" />
-                            <TextBlock Classes="Caption" Grid.Column="1" Text="{Binding StatusText}" />
-                        </Grid>
-                        <StackPanel Grid.Row="1" Margin="16,0,16,12" Spacing="12">
-                            <TextBlock Classes="Caption" Text="{lan:I18n FolderCompare.Label_Tip}" />
-                            <TextBlock TextWrapping="Wrap" Text="{lan:I18n FolderCompare.Tip_Content}" />
-                        </StackPanel>
-                    </Grid>
-                </Border>
-            </Grid>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
             <Border Grid.Column="2" Classes="ToolCard" Padding="0">
                 <Grid RowDefinitions="Auto,*">
-                    <TextBlock Grid.Row="0" Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Result}" Margin="16,12,16,4" />
-                    <ListBox Grid.Row="1" Margin="8,0,8,8"
-                             ItemsSource="{Binding CompareResults}">
+                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="{StaticResource CardPadding}">
+                        <TextBlock Classes="SectionHeader" Text="{lan:I18n FolderCompare.Group_Result}" VerticalAlignment="Center" />
+                        <CheckBox Grid.Column="1" Content="{lan:I18n FolderCompare.Option_Differences}"
+                                  IsEnabled="{Binding HasResults}" IsChecked="{Binding DifferencesOnly}" />
+                    </Grid>
+                    <TextBlock Grid.Row="1" IsVisible="{Binding ShowPlaceholder}" Text="{Binding Placeholder}"
+                               VerticalAlignment="Center" HorizontalAlignment="Center" TextWrapping="Wrap"
+                               TextAlignment="Center" Classes="Caption" Margin="{StaticResource CardPadding}" />
+                    <ListBox Grid.Row="1" IsVisible="{Binding !ShowPlaceholder}" Margin="8,0,8,8"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" ItemsSource="{Binding VisibleResults}">
                         <ListBox.ItemTemplate>
-                            <DataTemplate DataType="models:FolderCompareResult">
+                            <DataTemplate x:DataType="models:FolderCompareResult">
                                 <Border Classes="ToolCardTight" Margin="2,2">
-                                    <StackPanel>
-                                        <TextBlock Text="{Binding RelativePath}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding State}" Classes="Caption" />
-                                        <TextBlock Text="{Binding SourceDetail}" Classes="Caption" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding TargetDetail}" Classes="Caption" TextTrimming="CharacterEllipsis" />
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="{Binding RelativePath}" ToolTip.Tip="{Binding RelativePath}"
+                                                   FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding StateDisplay}" />
+                                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8"
+                                              IsVisible="{Binding SourceDetail, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                            <TextBlock Classes="Caption" Text="{lan:I18n FolderCompare.Label_SourceDetail}" />
+                                            <SelectableTextBlock Grid.Column="1" Classes="Caption" Text="{Binding SourceDetail}"
+                                                                 ToolTip.Tip="{Binding SourceDetail}" TextTrimming="CharacterEllipsis" />
+                                        </Grid>
+                                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8"
+                                              IsVisible="{Binding TargetDetail, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                            <TextBlock Classes="Caption" Text="{lan:I18n FolderCompare.Label_TargetDetail}" />
+                                            <SelectableTextBlock Grid.Column="1" Classes="Caption" Text="{Binding TargetDetail}"
+                                                                 ToolTip.Tip="{Binding TargetDetail}" TextTrimming="CharacterEllipsis" />
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
                             </DataTemplate>
@@ -78,6 +88,7 @@
             </Border>
         </Grid>
         <StackPanel Grid.Row="2" Classes="ActionBar">
+            <Button Command="{Binding CancelCommand}" IsVisible="{Binding IsComparing}" Content="{lan:I18n Common.Button_Cancel}" />
             <Button Command="{Binding CompareCommand}" Classes="Primary" Content="{lan:I18n FolderCompare.Button_Start}" />
         </StackPanel>
     </Grid>

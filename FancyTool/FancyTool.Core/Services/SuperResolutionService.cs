@@ -8,7 +8,7 @@ using SkiaSharp;
 
 namespace FancyToolAva.Services;
 
-public sealed class SuperResolutionService : ISuperResolutionService
+public sealed class SuperResolutionService : ISuperResolutionService, IProgress<ModelDownloadProgress>
 {
     public const int MaxOutputDimension = 16384;
 
@@ -48,81 +48,82 @@ public sealed class SuperResolutionService : ISuperResolutionService
     private const int TilePad = 32;
 
     private readonly ISuperResolutionPreferences _preferences;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _downloadGate = new();
     private Task? _warmupTask;
-    private CancellationTokenSource? _warmupCts;
-    private string? _lastDownloadError;
-    private readonly Dictionary<SuperResolutionModel, double> _perModelProgress = new();
-    private string? _activeFileName;
+    private int _downloads;
+    private volatile string? _lastDownloadError;
+    private bool _stopping;
 
     public event Action<ModelDownloadProgress>? DownloadProgressChanged;
     public event EventHandler<bool>? IsDownloadingChanged;
 
-    public Task WarmupTask => _warmupTask ?? Task.CompletedTask;
-
-    private bool _isDownloading;
-    public bool IsDownloading
+    // 兼容显式的全模型预热入口。创建服务或只使用普通图片转换时不启动任何网络请求。
+    public Task WarmupTask
     {
-        get => _isDownloading;
-        private set
+        get
         {
-            if (_isDownloading == value) return;
-            _isDownloading = value;
-            IsDownloadingChanged?.Invoke(this, value);
+            lock (_downloadGate)
+            {
+                ObjectDisposedException.ThrowIf(_stopping, this);
+                return _warmupTask ??= PrepareAsync(ModelManifest.RealEsrgan, true, CancellationToken.None);
+            }
         }
     }
 
+    public bool IsDownloading => Volatile.Read(ref _downloads) != 0;
     public string? LastDownloadError => _lastDownloadError;
 
-    public SuperResolutionService(
-        ILogger<SuperResolutionService> logger,
-        ISuperResolutionPreferences preferences,
-        ModelDownloadService downloader)
+    public SuperResolutionService(ILogger<SuperResolutionService> logger,
+        ISuperResolutionPreferences preferences, ModelDownloadService downloader)
     {
         _logger = logger;
         _preferences = preferences;
         _downloader = downloader;
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
-        _warmupTask = StartWarmupAsync();
     }
 
-    private async Task StartWarmupAsync()
+    public Task PrepareModelAsync(SuperResolutionModel model, CancellationToken ct) =>
+        PrepareAsync([ModelManifest.GetImageModel(model)], false, ct);
+
+    private async Task PrepareAsync(IReadOnlyList<ModelManifestEntry> models, bool warmup, CancellationToken ct)
     {
-        // Defer to a background thread so the UI thread isn't blocked on the
-        // first read of each file (33 MB ONNX IO + SHA256 is non-trivial).
-        await Task.Yield();
-        IsDownloading = true;
-        OnDownloadProgress(new ModelDownloadProgress(
-            string.Empty, ModelDownloadStage.Connecting, 0, null, "正在准备…"));
+        CancellationTokenSource operation;
+        lock (_downloadGate)
+        {
+            ObjectDisposedException.ThrowIf(_stopping, this);
+            operation = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        }
+        if (Interlocked.Increment(ref _downloads) == 1) PublishDownloading(true);
         try
         {
-            _warmupCts = new CancellationTokenSource();
-            var progress = new Progress<ModelDownloadProgress>(OnDownloadProgress);
-            await _downloader
-                .UseModelsAsync(ModelManifest.RealEsrgan, () => AppPaths.ModelsDirectory, _ => true, progress, _warmupCts.Token)
-                .ConfigureAwait(false);
             _lastDownloadError = null;
-            _logger.LogInformation("All super-resolution models are ready in {Dir}", _modelsDirectory);
+            var token = operation.Token;
+            await Task.Run(() => _downloader.UseModelsAsync(models, () => AppPaths.ModelsDirectory,
+                _ => true, this, token), token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            // App shutting down. Nothing to do.
+            if (!warmup) throw;
         }
         catch (Exception ex)
         {
             _lastDownloadError = ex.Message;
-            _logger.LogError(ex, "Model warmup failed");
+            _logger.LogWarning(ex, "准备超分模型失败");
+            if (!warmup) throw;
         }
         finally
         {
-            IsDownloading = false;
+            operation.Dispose();
+            if (Interlocked.Decrement(ref _downloads) == 0) PublishDownloading(false);
         }
     }
 
-    private void OnDownloadProgress(ModelDownloadProgress p)
-    {
-        _activeFileName ??= p.FileName;
-        _uiContext.Post(_ => DownloadProgressChanged?.Invoke(p), null);
-    }
+    private void PublishDownloading(bool downloading) =>
+        _uiContext.Post(_ => IsDownloadingChanged?.Invoke(this, downloading), null);
+
+    void IProgress<ModelDownloadProgress>.Report(ModelDownloadProgress value) =>
+        _uiContext.Post(_ => DownloadProgressChanged?.Invoke(value), null);
 
     public IReadOnlyList<string> AvailableModels { get; } = new[]
     {
@@ -156,12 +157,7 @@ public sealed class SuperResolutionService : ISuperResolutionService
         if (!IsModelAvailable(model))
         {
             string name = GetFileName(model);
-            string detail = _isDownloading
-                ? $"正在下载模型 '{name}'，请稍候。"
-                : !string.IsNullOrEmpty(_lastDownloadError)
-                    ? $"模型 '{name}' 下载失败：{_lastDownloadError}。可重启程序重试。"
-                    : $"模型 '{name}' 不存在，请重启程序自动下载。";
-            throw new FileNotFoundException(detail, name);
+            throw new FileNotFoundException(LocalizationRegistry.Get("ImageConvert.Msg_SrModelMissing", name), name);
         }
 
         var srcBitmap = source;
@@ -760,9 +756,17 @@ public sealed class SuperResolutionService : ISuperResolutionService
             _extraInputs.Clear();
             _sessionUsesDml.Clear();
             _sessionWindows.Clear();
-            foreach (var session in _frameSessions.Values) session.Dispose();
+            foreach (var session in _frameSessions.Values)
+            {
+                try { session.Dispose(); }
+                catch (Exception ex) { _logger.LogWarning(ex, "释放图像超分会话失败"); }
+            }
             _frameSessions.Clear();
-            foreach (var session in _npuSessions.Values) session.Dispose();
+            foreach (var session in _npuSessions.Values)
+            {
+                try { session.Dispose(); }
+                catch (Exception ex) { _logger.LogWarning(ex, "释放图像超分会话失败"); }
+            }
             _npuSessions.Clear();
             _npuDevices.Clear();
             _npuFailures.Clear();
@@ -772,8 +776,14 @@ public sealed class SuperResolutionService : ISuperResolutionService
 
     public void Dispose()
     {
-        try { _warmupCts?.Cancel(); } catch { }
-        _warmupCts?.Dispose();
+        lock (_downloadGate)
+        {
+            if (_stopping) return;
+            _stopping = true;
+        }
+        try { _lifetime.Cancel(); }
+        catch (Exception ex) { _logger.LogWarning(ex, "取消模型下载失败"); }
+        finally { _lifetime.Dispose(); }
         lock (_inferenceGate)
         {
             ReleaseSessionsCore();

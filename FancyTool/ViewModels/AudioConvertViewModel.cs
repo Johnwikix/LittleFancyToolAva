@@ -12,15 +12,9 @@ using Microsoft.Extensions.Logging;
 
 namespace FancyToolAva.ViewModels;
 
-public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFileItemOwner, IDisposable
+public partial class AudioConvertViewModel : ViewModelBase, IViewState, IViewLifecycle, IShutdownParticipant, IAudioFileItemOwner, IDisposable
 {
-    private static readonly HashSet<string> AudioExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // 解码端全走内置 FFmpeg，输入覆盖常见（含 DSD/WavPack/APE/MPC/TTA/TAK/AMR/DTS 等）
-        ".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".m4b", ".aac", ".opus", ".wma",
-        ".aiff", ".aif", ".ape", ".dsf", ".dff", ".wv", ".mpc", ".mp+", ".tta", ".tak",
-        ".amr", ".awb", ".mka", ".caf", ".ac3", ".eac3", ".dts", ".dtshd", ".mp2", ".mid", ".aifc"
-    };
+    private static IReadOnlySet<string> AudioExtensions => BatchInputFormats.Audio;
 
     private static bool IsAudioFile(string path)
     {
@@ -33,19 +27,16 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
     private readonly INotificationService _notificationService;
     private readonly IViewStateService _viewStateService;
     private readonly ILogger<AudioConvertViewModel> _logger;
-    private CancellationTokenSource? _cts;
-    private int _completedCountField;
-    private int _failedCountField;
-    private bool _isDisposed;
+    private MediaBatch? _batch;
+    private readonly MediaProbeQueue<AudioFileItem, AudioProbeInfo> _probes;
+    private readonly UiOperationTracker _activity = new();
+    private bool IsStopping => _activity.Stopping;
+    private bool _released;
     private bool _probeFailureNotified;
-    private volatile bool _stopRequested;
 
     string IViewState.ViewName => "audioConvertView";
 
     public RangeObservableCollection<AudioFileItem> FileItems { get; } = [];
-
-    // 探测队列闸门：上千文件若不限流并发开 FFmpeg 探测，线程池与磁盘会被打满
-    private readonly SemaphoreSlim _probeGate = new(Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
 
     public AudioFileItem? SelectedFileItem
     {
@@ -112,10 +103,23 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
     // ── 位深（无损 PCM） ──
     public List<string> BitDepthLabels { get; } = ["Auto", "16-bit", "24-bit", "32-bit int", "32-bit float"];
 
+    public int BitDepthIndex
+    {
+        get => Math.Max(0, BitDepthLabels.IndexOf(SelectedBitDepth ?? BitDepthLabels[0]));
+        set
+        {
+            if (value >= 0 && value < BitDepthLabels.Count)
+                SelectedBitDepth = BitDepthLabels[value];
+        }
+    }
+
     public string? SelectedBitDepth
     {
         get => field;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) OnPropertyChanged(nameof(BitDepthIndex));
+        }
     } = "Auto";
 
     public AudioBitDepthMode BitDepthEnum => SelectedBitDepth switch
@@ -131,10 +135,23 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
     public List<string> SampleRateLabels { get; } =
         ["Same as Source", "44100", "48000", "88200", "96000", "176400", "192000"];
 
+    public int SampleRateIndex
+    {
+        get => Math.Max(0, SampleRateLabels.IndexOf(SelectedSampleRate ?? SampleRateLabels[0]));
+        set
+        {
+            if (value >= 0 && value < SampleRateLabels.Count)
+                SelectedSampleRate = SampleRateLabels[value];
+        }
+    }
+
     public string? SelectedSampleRate
     {
         get => field;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) OnPropertyChanged(nameof(SampleRateIndex));
+        }
     } = "Same as Source";
 
     public int SampleRateHz
@@ -179,15 +196,20 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
     public bool CopyMetadata { get => field; set => SetProperty(ref field, value); } = true;
 
     public bool IsFfmpegAvailable => _ffmpegService.IsAvailable;
+    public string FfmpegStatusText => _ffmpegService.LastError ?? LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegNotAvailable");
 
     public bool IsBusy
     {
         get => field;
         set
         {
-            if (SetProperty(ref field, value)) InvalidateCommands();
+            if (!SetProperty(ref field, value)) return;
+            InvalidateCommands();
+            OnPropertyChanged(nameof(ShowPauseButton));
         }
     }
+
+    public bool ShowPauseButton => IsBusy && _batch is { Scanning: false };
 
     public int TotalCount { get => field; set => SetProperty(ref field, value); }
     public int CompletedCount { get => field; set => SetProperty(ref field, value); }
@@ -202,7 +224,10 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
         set
         {
             if (SetProperty(ref field, value))
+            {
                 OnPropertyChanged(nameof(PauseResumeLabel));
+                RefreshBatchProgressText();
+            }
         }
     }
 
@@ -212,6 +237,9 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
     public string BatchProgressText { get => field; set => SetProperty(ref field, value); } = string.Empty;
 
     public bool IncludeAllInFolderScan { get => field; set => SetProperty(ref field, value); }
+
+    public IReadOnlyList<MediaOption> BitDepthOptions { get; }
+    public IReadOnlyList<MediaOption> SampleRateOptions { get; }
 
     public AudioConvertViewModel(
         IAudioConvertService convertService,
@@ -226,20 +254,49 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
         _fileDialogService = fileDialogService;
         _notificationService = notificationService;
         _viewStateService = viewStateService;
-        _logger = logger ?? LoggerFactory.Create(b => { }).CreateLogger<AudioConvertViewModel>();
+        _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<AudioConvertViewModel>.Instance;
+        _probes = new((item, ct) => _convertService.ProbeAsync(item.FilePath, ct),
+            item => !IsStopping && ReferenceEquals(item.Owner, this), PublishProbe, _logger, _activity);
+        BitDepthOptions = MediaOption.Audio(BitDepthLabels);
+        SampleRateOptions = MediaOption.Audio(SampleRateLabels);
         _viewStateService.Register(this);
         FileItems.CollectionChanged += (_, _) => InvalidateCommands();
+        _ffmpegService.AvailabilityChanged += OnFfmpegAvailabilityChanged;
+        if (!_ffmpegService.IsAvailable) _ = ValidateFfmpegAsync();
         I18nManager.Instance.CultureChanged += OnCultureChanged;
         UpdateStatusText();
+    }
+
+    private async Task ValidateFfmpegAsync()
+    {
+        using var work = _activity.Begin();
+        try { await _ffmpegService.ValidateAsync(); }
+        catch (Exception ex) { _logger.LogWarning(ex, "FFmpeg 初始化失败"); }
+    }
+
+    private void OnFfmpegAvailabilityChanged(object? sender, bool available)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (IsStopping) return;
+            if (available) _probes.Start();
+            OnPropertyChanged(nameof(IsFfmpegAvailable));
+            OnPropertyChanged(nameof(FfmpegStatusText));
+            InvalidateCommands();
+        });
     }
 
     private void OnCultureChanged(object? sender, EventArgs e)
     {
         Dispatcher.UIThread.Post(() =>
         {
+            if (IsStopping) return;
             UpdateStatusText();
             OnPropertyChanged(nameof(PauseResumeLabel));
+            OnPropertyChanged(nameof(FfmpegStatusText));
             RefreshBatchProgressText();
+            foreach (var option in BitDepthOptions) option.Refresh();
+            foreach (var option in SampleRateOptions) option.Refresh();
             foreach (var item in FileItems) item.RefreshLocalization();
         });
     }
@@ -261,25 +318,35 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
         }
     }
 
-    private bool CanModify() => !IsBusy;
+    private bool CanModify() => !IsStopping && !IsBusy;
 
-    private bool CanPauseOrStop() => IsBusy;
+    private bool CanStop() => !IsStopping && IsBusy && _batch is { Cancelled: false };
 
-    [RelayCommand(CanExecute = nameof(CanPauseOrStop))]
-    private void TogglePause() => IsPaused = !IsPaused;
+    private bool CanPause() => CanStop() && ShowPauseButton;
 
-    [RelayCommand(CanExecute = nameof(CanPauseOrStop))]
+    [RelayCommand(CanExecute = nameof(CanPause))]
+    private void TogglePause()
+    {
+        if (!CanPause()) return;
+        _batch!.SetPaused(!IsPaused);
+        IsPaused = !IsPaused;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanStop))]
     private void StopConvert()
     {
-        if (!IsBusy) return;
-        _stopRequested = true;
-        _logger.LogWarning("用户终止批量音频转换（已完成 {Done}/{Total}）", _completedCountField - Volatile.Read(ref _failedCountField), TotalCount);
-        _cts?.Cancel();
+        if (!CanStop()) return;
+        _batch!.Cancel();
+        IsPaused = false;
+        RefreshBatchProgressText();
+        TogglePauseCommand.NotifyCanExecuteChanged();
+        StopConvertCommand.NotifyCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanModify))]
     private async Task AddFiles()
     {
+        if (!CanModify()) return;
         IReadOnlyList<FilePickerFileType> filters =
         [
             new(LocalizationRegistry.Get("AudioTranscode.Picker_AudioFile"))
@@ -289,145 +356,106 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
             new(LocalizationRegistry.Get("VideoTranscode.Picker_AllFiles")) { Patterns = ["*.*"] }
         ];
         var paths = await _fileDialogService.PickOpenFilesAsync(LocalizationRegistry.Get("AudioTranscode.Picker_SelectAudio"), filters);
-        if (paths == null) return;
-        await AddPathsAsync(paths);
+        if (paths != null) await AddPathsAsync(paths);
     }
 
     [RelayCommand(CanExecute = nameof(CanModify))]
     private async Task AddFolder()
     {
+        if (!CanModify()) return;
         string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("AudioTranscode.Picker_SelectFolder"));
-        if (folder == null) return;
-        await AddPathsAsync(new[] { folder });
+        if (folder != null) await AddPathsAsync([folder]);
     }
 
     [RelayCommand(CanExecute = nameof(CanModify))]
     private void ClearList()
     {
+        if (!CanModify()) return;
+        _probes.Clear();
+        foreach (var item in FileItems) item.Owner = null;
+        _probeFailureNotified = false;
         FileItems.Clear();
+        SelectedFileItem = null;
         UpdateStatusText();
     }
 
     void IAudioFileItemOwner.Remove(AudioFileItem item)
     {
+        if (!CanModify()) return;
+        item.Owner = null;
+        _probes.Remove(item);
         FileItems.Remove(item);
+        if (ReferenceEquals(SelectedFileItem, item)) SelectedFileItem = FileItems.FirstOrDefault();
         UpdateStatusText();
     }
 
-    public void AddDroppedPaths(IEnumerable<string> paths)
-    {
-        if (IsBusy) return;
-        _ = AddPathsAsync(paths);
-    }
+    public void AddDroppedPaths(IEnumerable<string> paths) => _ = AddPathsAsync(paths);
 
-    /// <summary>
-    /// 扫描与去重在后台线程完成（上万文件/大目录时枚举可达分钟级，不能占着 UI 线程），
-    /// 回到 UI 线程后一次性 AddRange 批量入列表，避免逐条通知引发上千次布局。
-    /// </summary>
     private async Task AddPathsAsync(IEnumerable<string> paths)
     {
-        if (IsBusy) return;
-        string[] roots = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
-        if (roots.Length == 0) return;
-
-        bool includeAll = IncludeAllInFolderScan;
-        // 已有文件快照在 UI 线程构建：扫描在后台跑，期间其他添加完成会改列表，不能在后台枚举它
-        var existing = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var found = await Task.Run(() => BatchFileScanner.Scan(roots, file => includeAll || IsAudioFile(file), existing))
-            .ConfigureAwait(true);
-        if (IsBusy || found.Count == 0) return;
-
-        // 再次按当前列表去重（扫描期间用户可能又添加了同一批文件）
-        var current = new HashSet<string>(FileItems.Select(x => x.FilePath), StringComparer.OrdinalIgnoreCase);
-        var newItems = new List<AudioFileItem>(found.Count);
-        foreach ((string file, string? root) in found)
-        {
-            if (current.Contains(file)) continue;
-            current.Add(file);
-            newItems.Add(new AudioFileItem(file, root) { Owner = this });
-        }
-        FileItems.AddRange(newItems);
-        foreach (var item in newItems)
-            _ = ProbeItemAsync(item);
-        UpdateStatusText();
-    }
-
-    private async Task ProbeItemAsync(AudioFileItem item)
-    {
-        if (!_ffmpegService.IsAvailable) return;
-        await _probeGate.WaitAsync().ConfigureAwait(false);
+        if (!CanModify()) return;
+        using var work = _activity.Begin();
+        using var batch = _batch = new MediaBatch(scanning: true);
+        IsBusy = true;
+        ConversionProgress = 0;
+        BatchProgressText = LocalizationRegistry.Get("Common.Msg_Scanning");
         try
         {
-            var info = await _convertService.ProbeAsync(item.FilePath).ConfigureAwait(false);
-            if (info != null) Dispatcher.UIThread.Post(() => item.ProbeInfo = info);
+            bool includeAll = IncludeAllInFolderScan;
+            var added = await batch.ScanAsync(paths, FileItems, path => includeAll || IsAudioFile(path),
+                (path, root) => new AudioFileItem(path, root) { Owner = this });
+            if (batch.Cancelled || added.Count == 0) return;
+            FileItems.AddRange(added);
+            _probes.Add(added);
+            if (_ffmpegService.IsAvailable) _probes.Start();
         }
-        catch
+        catch (OperationCanceledException) when (batch.Cancelled) { }
+        catch (Exception ex)
         {
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (_probeFailureNotified) return;
-                _probeFailureNotified = true;
-                _notificationService.ShowWarn(LocalizationRegistry.Get("AudioTranscode.Msg_FileProbeFailed", item.FileName));
-            });
+            _logger.LogWarning(ex, "媒体文件扫描失败");
+            if (!IsStopping) _notificationService.ShowError(LocalizationRegistry.Get("Common.Msg_ScanFailed", ex.Message));
         }
         finally
         {
-            _probeGate.Release();
+            _batch = null;
+            IsBusy = false;
+            UpdateStatusText();
         }
+    }
+
+    private void PublishProbe(AudioFileItem item, AudioProbeInfo? info)
+    {
+        item.ProbeInfo = info;
+        if (info != null || _probeFailureNotified) return;
+        _probeFailureNotified = true;
+        _notificationService.ShowWarn(LocalizationRegistry.Get("AudioTranscode.Msg_FileProbeFailed", item.FileName));
     }
 
     [RelayCommand(CanExecute = nameof(CanModify))]
     private async Task PickOutputFolder()
     {
-        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("AudioTranscode.Picker_SelectOutputDir"));
-        if (folder != null) OutputFolder = folder;
+        if (!CanModify()) return;
+        string? folder = await _fileDialogService.PickFolderAsync(LocalizationRegistry.Get("VideoTranscode.Picker_SelectOutputDir"));
+        if (folder != null && CanModify()) OutputFolder = folder;
     }
 
     [RelayCommand(CanExecute = nameof(CanOpenOutputFolder))]
     private void OpenOutputFolder()
     {
-        if (!string.IsNullOrEmpty(OutputFolder))
-            _fileDialogService.OpenInExplorer(OutputFolder);
+        if (CanOpenOutputFolder()) _fileDialogService.OpenInExplorer(OutputFolder!);
     }
 
-    private bool CanOpenOutputFolder() => !IsBusy && !string.IsNullOrEmpty(OutputFolder) && Directory.Exists(OutputFolder!);
+    private bool CanOpenOutputFolder() => CanModify() && !string.IsNullOrWhiteSpace(OutputFolder);
 
-    private bool CanStartConvert() => !IsBusy && FileItems.Count > 0 && _ffmpegService.IsAvailable;
+    private bool CanStartConvert() => CanModify() && FileItems.Count > 0 && _ffmpegService.IsAvailable;
 
     [RelayCommand(CanExecute = nameof(CanStartConvert))]
     private async Task StartConvert()
     {
-        if (IsBusy) return;
-        if (!_ffmpegService.IsAvailable)
-        {
-            Dispatcher.UIThread.Post(() => _notificationService.ShowError(LocalizationRegistry.Get("VideoTranscode.Msg_FfmpegNotAvailable")));
-            return;
-        }
-
-        bool useSourceDir = string.IsNullOrWhiteSpace(OutputFolder);
-        if (!useSourceDir && !Directory.Exists(OutputFolder!))
-        {
-            Dispatcher.UIThread.Post(() => _notificationService.ShowError(LocalizationRegistry.Get("VideoTranscode.Msg_OutputDirMissing")));
-            return;
-        }
-        if (FileItems.Count == 0) return;
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        _stopRequested = false;
-        IsPaused = false;
-        IsBusy = true;
-        TotalCount = FileItems.Count;
-        CompletedCount = 0;
-        FailedCount = 0;
-        _completedCountField = 0;
-        _failedCountField = 0;
-        ConversionProgress = 0;
-        UpdateStatusText();
-        RefreshBatchProgressText();
-
+        if (!CanStartConvert()) return;
         var options = new AudioConvertOptions
         {
+            OverwriteOutput = false,
             Format = FormatEnum,
             BitrateKbps = BitrateKbps,
             BitDepth = BitDepthEnum,
@@ -437,114 +465,94 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
             EnableSpectralEnhancement = EnableSpectralEnhancement,
             UpsamplingMultiplier = UpsamplingMultiplier,
         };
-        string targetExt = AudioConvertService.GetExtension(options.Format);
-        _logger.LogInformation("批量音频转换开始：{Count} 个文件，格式 {Format}，输出目录 {Dir}",
-            TotalCount, options.Format, useSourceDir ? "(源文件目录)" : OutputFolder);
-
-        foreach (var item in FileItems) item.Status = FileStatus.Pending;
-
-        // 路径规划含逐文件 File.Exists/建目录磁盘 IO，上千文件时移出 UI 线程
-        var snapshot = FileItems.ToArray();
-        var plan = await Task.Run(() =>
+        var items = FileItems.ToArray();
+        string? folder = OutputFolder;
+        using var work = _activity.Begin();
+        using var batch = _batch = new MediaBatch();
+        IsPaused = false;
+        IsBusy = true;
+        TotalCount = items.Length;
+        CompletedCount = 0;
+        FailedCount = 0;
+        ConversionProgress = 0;
+        RefreshBatchProgressText();
+        try
         {
-            // 并行执行前统一规划输出路径：文件夹添加的文件镜像源目录结构到输出目录，
-            // 单独添加的文件平铺；同名文件在批内与磁盘上去重，避免并发写冲突。
-            var taken = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            var result = new List<(AudioFileItem, string)>(snapshot.Length);
-            foreach (var item in snapshot)
+            foreach (var item in items)
             {
-                string sourceDir = Path.GetDirectoryName(item.FilePath) ?? Path.GetTempPath();
-                string outputDir = useSourceDir ? sourceDir
-                    : OutputPathPlanner.ResolveOutputDir(OutputFolder!, item.FilePath, item.RootFolder);
-                bool sameDir = string.Equals(Path.GetFullPath(outputDir), Path.GetFullPath(sourceDir), StringComparison.OrdinalIgnoreCase);
-                string outputPath = OutputPathPlanner.PlanUniquePath(outputDir,
-                    Path.GetFileNameWithoutExtension(item.FileName), targetExt, sameDir, taken);
-                result.Add((item, outputPath));
+                item.Status = FileStatus.Pending;
+                item.ErrorMessage = null;
+                item.Progress = 0;
             }
-            return result;
-        }).ConfigureAwait(false);
-
-        // 单条音频管线基本单线程，并行度取逻辑核数（封顶 8 已足够吃满 IO+编码）
-        int dop = Math.Clamp(Environment.ProcessorCount, 1, 8);
-        await Parallel.ForEachAsync(plan, new ParallelOptions { MaxDegreeOfParallelism = dop }, async (entry, _) =>
-        {
-            var (item, outputPath) = entry;
-            // 暂停：不再启动新任务（进行中的跑完为止）；终止：直接返回不再排队
-            while (IsPaused && !_cts.Token.IsCancellationRequested)
-                await Task.Delay(200).ConfigureAwait(false);
-            if (_cts.Token.IsCancellationRequested) return;
-
-            Dispatcher.UIThread.Post(() => { item.Status = FileStatus.Converting; item.Progress = 0; });
-            var progress = new Progress<double>(p => Dispatcher.UIThread.Post(() => item.Progress = p));
-
-            bool itemFailed = false;
-            try
-            {
-                await _convertService.ConvertAsync(item.FilePath, outputPath, options, progress, _cts.Token).ConfigureAwait(false);
-                Dispatcher.UIThread.Post(() => { item.Progress = 1.0; item.Status = FileStatus.Completed; });
-            }
-            catch (OperationCanceledException)
-            {
-                Dispatcher.UIThread.Post(() => item.Status = FileStatus.Pending);
-            }
-            catch (Exception ex)
-            {
-                itemFailed = true;
-                string msg = ex.Message.Split('\n').FirstOrDefault() ?? ex.Message;
-                // 失败明细落日志文件（logs/tool-*.log）：哪个文件、因为什么
-                _logger.LogError(ex, "音频转换失败: {File} -> {Output}", item.FilePath, outputPath);
-                Dispatcher.UIThread.Post(() => { item.Status = FileStatus.Failed; item.ErrorMessage = msg.Length > 200 ? msg[..200] : msg; });
-            }
-            finally
-            {
-                if (itemFailed) Interlocked.Increment(ref _failedCountField);
-                int processed = Interlocked.Increment(ref _completedCountField);
-                int failed = Volatile.Read(ref _failedCountField);
-                Dispatcher.UIThread.Post(() =>
-                {
-                    CompletedCount = processed - failed;
-                    FailedCount = failed;
-                    ConversionProgress = (double)processed / TotalCount;
-                    UpdateStatusText();
-                    RefreshBatchProgressText();
-                });
-            }
-        }).ConfigureAwait(false);
-
-        IsBusy = false;
-
-        int finalFailed = Volatile.Read(ref _failedCountField);
-        int finalTotal = TotalCount;
-        int finalProcessed = Volatile.Read(ref _completedCountField);
-        int finalDone = finalProcessed - finalFailed;
-        Dispatcher.UIThread.Post(() =>
-        {
-            FailedCount = finalFailed;
-            CompletedCount = finalDone;
-            if (_stopRequested)
-            {
-                _logger.LogWarning("批量音频转换已终止：完成 {Done}/{Total}，失败 {Failed}", finalDone, finalTotal, finalFailed);
-                _notificationService.ShowInfo(LocalizationRegistry.Get("VideoTranscode.Msg_Stopped", finalDone, finalTotal, finalFailed));
-            }
-            else if (finalFailed == 0)
-                _notificationService.ShowSuccess(LocalizationRegistry.Get("AudioTranscode.Msg_AllDone", finalTotal));
+            await batch.RunAsync(items, folder, AudioConvertService.GetExtension(options.Format),
+                Math.Clamp(Environment.ProcessorCount, 1, 8),
+                (item, target, progress, ct) => _convertService.ConvertAsync(item.FilePath, target, options, progress, ct),
+                OnFileFinished, _logger);
+            if (IsStopping) return;
+            if (batch.Cancelled) NotifyStopped();
+            else if (FailedCount == 0)
+                _notificationService.ShowSuccess(LocalizationRegistry.Get("AudioTranscode.Msg_AllDone", TotalCount));
             else
-                _notificationService.ShowWarn(LocalizationRegistry.Get("VideoTranscode.Msg_PartialFail", finalFailed, finalTotal));
-        });
+                _notificationService.ShowWarn(LocalizationRegistry.Get("VideoTranscode.Msg_PartialFail", FailedCount, TotalCount));
+        }
+        catch (OperationCanceledException) when (batch.Cancelled)
+        {
+            NotifyStopped();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "批量音视频处理失败，输出目录 {Directory}", folder);
+            if (!IsStopping) _notificationService.ShowError(LocalizationRegistry.Get("Common.Msg_BatchFailed", ex.Message));
+        }
+        finally
+        {
+            _batch = null;
+            IsPaused = false;
+            IsBusy = false;
+            RefreshBatchProgressText();
+        }
+    }
+
+    private void NotifyStopped()
+    {
+        if (!IsStopping)
+            _notificationService.ShowInfo(LocalizationRegistry.Get("VideoTranscode.Msg_Stopped", CompletedCount, TotalCount, FailedCount));
+    }
+
+    private void OnFileFinished(AudioFileItem item)
+    {
+        if (item.Status == FileStatus.Completed) CompletedCount++;
+        else if (item.Status == FileStatus.Failed) FailedCount++;
+        ConversionProgress = (double)(CompletedCount + FailedCount) / TotalCount;
+        RefreshBatchProgressText();
     }
 
     private void RefreshBatchProgressText()
     {
+        if (_batch is { Cancelled: true })
+        {
+            BatchProgressText = LocalizationRegistry.Get("VideoTranscode.Status_Stopping");
+            return;
+        }
+        if (_batch is { Scanning: true })
+        {
+            BatchProgressText = LocalizationRegistry.Get("Common.Msg_Scanning");
+            return;
+        }
         BatchProgressText = TotalCount > 0
             ? LocalizationRegistry.Get("VideoTranscode.Status_BatchProgress", CompletedCount, TotalCount, ConversionProgress, FailedCount)
             : string.Empty;
+        if (IsPaused) BatchProgressText = LocalizationRegistry.Get("VideoTranscode.Status_Paused", BatchProgressText);
     }
+
+    public bool IsQueueEmpty => FileItems.Count == 0;
 
     private void UpdateStatusText()
     {
         StatusText = FileItems.Count == 0
             ? LocalizationRegistry.Get("AudioTranscode.Status_Files")
-            : LocalizationRegistry.Get("VideoTranscode.Status_FileCount", FileItems.Count);
+            : LocalizationRegistry.Get("VideoTranscode.Status_FileShort", FileItems.Count);
+        OnPropertyChanged(nameof(IsQueueEmpty));
     }
 
     object IViewState.CaptureState() => new AudioConvertViewState
@@ -589,13 +597,35 @@ public partial class AudioConvertViewModel : ViewModelBase, IViewState, IAudioFi
         }
     }
 
+    void IViewLifecycle.OnNavigatedTo()
+    {
+        if (!IsStopping) _probes.Resume(_ffmpegService.IsAvailable);
+    }
+
+    void IViewLifecycle.OnNavigatedFrom()
+    {
+        // 页面由导航项保留，离开时停止非必要的探测，用户启动的转码继续运行。
+        _probes.Suspend();
+    }
+
+    public Task StopAsync()
+    {
+        if (IsStopping) return _activity.Stop();
+        Task drained = _activity.Stop();
+        _batch?.Cancel();
+        _probes.Clear();
+        InvalidateCommands();
+        return drained;
+    }
+
     public void Dispose()
     {
-        if (_isDisposed) return;
-        _isDisposed = true;
-        try { I18nManager.Instance.CultureChanged -= OnCultureChanged; } catch { }
-        _cts?.Cancel();
-        _cts?.Dispose();
+        if (_released) return;
+        _released = true;
+        _ = StopAsync();
+        _ffmpegService.AvailabilityChanged -= OnFfmpegAvailabilityChanged;
+        I18nManager.Instance.CultureChanged -= OnCultureChanged;
+        foreach (var item in FileItems) item.Owner = null;
         _viewStateService.Unregister(this);
     }
 }

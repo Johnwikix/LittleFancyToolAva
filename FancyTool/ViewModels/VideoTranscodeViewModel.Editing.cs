@@ -45,7 +45,7 @@ public partial class VideoTranscodeViewModel
         1 / (SelectedFileItem?.ProbeInfo?.Fps is > 0 and var fps ? Math.Max(1, fps) : 30));
 
     /// <summary>Gets whether the selected file has a known video duration and can be edited.</summary>
-    public bool CanEditTrim => !IsBusy && SourceDurationSeconds > 0;
+    public bool CanEditTrim => CanModify() && SourceDurationSeconds > 0;
 
     /// <summary>Gets or sets the inclusive trim start for the selected file.</summary>
     public double TrimStartSeconds
@@ -108,7 +108,12 @@ public partial class VideoTranscodeViewModel
     /// <summary>Gets the name of the source shown in the editing panel.</summary>
     public string PreviewFileName => SelectedFileItem?.FileName ?? LocalizationRegistry.Get("VideoTranscode.Label_Preview");
 
-    private static string FormatVideoTime(double seconds) => TimeSpan.FromMilliseconds(Math.Round(Math.Max(0, seconds) * 1000)).ToString(@"hh\:mm\:ss\.fff");
+    private static string FormatVideoTime(double seconds)
+    {
+        long ms = double.IsFinite(seconds) && seconds > 0
+            ? (long)Math.Min(Math.Round(seconds * 1000), long.MaxValue / 2) : 0;
+        return $"{ms / 3600000:00}:{ms / 60000 % 60:00}:{ms / 1000 % 60:00}.{ms % 1000:000}";
+    }
 
     private void OnFileItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
@@ -118,6 +123,7 @@ public partial class VideoTranscodeViewModel
 
     private void OnSelectedItemChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (IsStopping) return;
         if (e.PropertyName == nameof(VideoFileItem.ProbeInfo)) RefreshEditor();
         if (e.PropertyName is nameof(VideoFileItem.Status) or nameof(VideoFileItem.Progress))
         {
@@ -141,7 +147,7 @@ public partial class VideoTranscodeViewModel
 
     private void RefreshEditor()
     {
-        _previewCts?.Cancel();
+        UiOperationTracker.Cancel(_previewCts);
         Interlocked.Exchange(ref _progressPreviewTarget, SelectedFileItem is { } selected
             ? new ProgressPreviewTarget(selected, new VideoPreviewBuffer()) : null)?.Buffer.Dispose();
         _previewError = null;
@@ -184,15 +190,21 @@ public partial class VideoTranscodeViewModel
     private bool CanPreviewBoundary() => CanEditTrim;
 
     [RelayCommand(CanExecute = nameof(CanPreviewBoundary))]
-    private void PreviewStart() => RequestPreview(TrimStartSeconds);
+    private void PreviewStart()
+    {
+        if (CanPreviewBoundary()) RequestPreview(TrimStartSeconds);
+    }
 
     [RelayCommand(CanExecute = nameof(CanPreviewBoundary))]
-    private void PreviewEnd() => RequestPreview(EndPreviewPosition);
+    private void PreviewEnd()
+    {
+        if (CanPreviewBoundary()) RequestPreview(EndPreviewPosition);
+    }
 
     [RelayCommand(CanExecute = nameof(CanPreviewBoundary))]
     private void ResetTrim()
     {
-        if (SelectedFileItem is not { } item) return;
+        if (!CanPreviewBoundary() || SelectedFileItem is not { } item) return;
         item.TrimStartSeconds = 0;
         item.TrimEndSeconds = null;
         RefreshTrimProperties();
@@ -201,17 +213,18 @@ public partial class VideoTranscodeViewModel
 
     private void RequestPreview(double position)
     {
-        _previewCts?.Cancel();
-        _previewCts?.Dispose();
+        if (SelectedFileItem is not { } item || IsStopping || _probes.Suspended) return;
+        UiOperationTracker.Cancel(_previewCts);
         var cts = _previewCts = new CancellationTokenSource();
-        if (SelectedFileItem is not { } item || _isDisposed) return;
         _previewError = null;
         IsPreviewLoading = true;
-        _ = LoadPreviewAsync(item, position, cts.Token);
+        _ = LoadPreviewAsync(item, position, cts);
     }
 
-    private async Task LoadPreviewAsync(VideoFileItem item, double position, CancellationToken ct)
+    private async Task LoadPreviewAsync(VideoFileItem item, double position, CancellationTokenSource source)
     {
+        using var work = _activity.Begin();
+        var ct = source.Token;
         bool entered = false;
         try
         {
@@ -219,7 +232,7 @@ public partial class VideoTranscodeViewModel
             await _previewGate.WaitAsync(ct);
             entered = true;
             var frame = await _videoService.GetPreviewAsync(item.FilePath, position, ct);
-            if (!ct.IsCancellationRequested && !_isDisposed && ReferenceEquals(item, SelectedFileItem))
+            if (!ct.IsCancellationRequested && !IsStopping && ReferenceEquals(item, SelectedFileItem))
             {
                 if (frame != null) ApplyPreview(frame);
                 else ReplacePreview(null);
@@ -228,7 +241,7 @@ public partial class VideoTranscodeViewModel
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested && !_isDisposed && ReferenceEquals(item, SelectedFileItem))
+            if (!ct.IsCancellationRequested && !IsStopping && ReferenceEquals(item, SelectedFileItem))
             {
                 _previewError = ex.Message;
                 ReplacePreview(null);
@@ -238,7 +251,11 @@ public partial class VideoTranscodeViewModel
         finally
         {
             if (entered) _previewGate.Release();
-            if (!ct.IsCancellationRequested && !_isDisposed && ReferenceEquals(item, SelectedFileItem))
+            // 仅拥有者在实际预览任务退出后释放，旧请求不能清掉随后启动的请求。
+            bool current = ReferenceEquals(_previewCts, source);
+            if (current) _previewCts = null;
+            source.Dispose();
+            if (current && !IsStopping && ReferenceEquals(item, SelectedFileItem))
             {
                 IsPreviewLoading = false;
                 OnPropertyChanged(nameof(PreviewStatusText));
@@ -275,14 +292,19 @@ public partial class VideoTranscodeViewModel
         old?.Dispose();
     }
 
-    internal void SetPreviewVisible(bool visible) => Volatile.Write(ref _previewVisible, visible);
+    internal void SetPreviewVisible(bool visible)
+    {
+        Volatile.Write(ref _previewVisible, visible && !IsStopping);
+        if (visible && SelectedFileItem?.ProbeInfo?.HasVideo == true && !HasPreview && !IsProgressPreview)
+            RequestPreview(TrimStartSeconds);
+    }
 
     internal void RenderLatestPreview()
     {
         var target = Volatile.Read(ref _progressPreviewTarget);
         using var frame = target?.Buffer.TakeLatest();
-        if (frame == null || _isDisposed || !ReferenceEquals(target?.Item, SelectedFileItem)) return;
-        _previewCts?.Cancel();
+        if (frame == null || IsStopping || !ReferenceEquals(target?.Item, SelectedFileItem)) return;
+        UiOperationTracker.Cancel(_previewCts);
         ApplyPreview(frame.Pixels, frame.Width, frame.Height, frame.PositionSeconds);
     }
 
@@ -290,7 +312,7 @@ public partial class VideoTranscodeViewModel
 
     private sealed class ProgressPreviewSink(VideoTranscodeViewModel owner, VideoFileItem item) : IVideoPreviewSink
     {
-        public bool WantsFrame => !owner._isDisposed && Volatile.Read(ref owner._previewVisible)
+        public bool WantsFrame => !owner.IsStopping && Volatile.Read(ref owner._previewVisible)
             && ReferenceEquals(Volatile.Read(ref owner._progressPreviewTarget)?.Item, item);
 
         public void Publish(ReadOnlySpan<byte> pixels, int width, int height, double positionSeconds)

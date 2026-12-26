@@ -3,12 +3,10 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
-using FluentAvalonia.UI.Controls;
 using Lang.Avalonia;
 using Lang.Avalonia.Json;
 using FancyToolAva.Algorithms;
 using FancyToolAva.Algorithms.Encryption;
-using FancyToolAva.Cli;
 using FancyToolAva.Models;
 using FancyToolAva.Services;
 using FancyToolAva.ViewModels;
@@ -81,36 +79,52 @@ namespace FancyToolAva
                 };
                 desktop.MainWindow = window;
                 var mainViewModel = (MainWindowViewModel)window.DataContext;
-                mainViewModel.WorkspaceRevoked += () => LicenseSessionRestarter.Restart(() =>
+                mainViewModel.WorkspaceRevoked += () => _ = LicenseSessionRestarter.RestartAsync(() =>
                 {
                     window.IsEnabled = false;
                     window.Hide();
-                }, host.SaveState);
+                }, mainViewModel.StopAsync, host.SaveState);
 
                 window.Opened += async (_, _) =>
                 {
-                    await license.InitializeAsync(window.TryGetPlatformHandle()?.Handle ?? 0);
-                    if (!license.CanUseApplication) await window.ShowLicensePromptAsync(license);
-                    else await ShowCliSkillPromptIfNeededAsync(window);
-                };
-                window.Activated += (_, _) => _ = license.RefreshAsync();
-
-                desktop.Exit += async (_, _) =>
-                {
                     try
                     {
-                        // 锁定启动没有注册任何页面，不能用空页面集合覆盖已保存的 ViewState。
-                        if (mainViewModel.HasStartedTools) host.SaveState();
+                        await license.InitializeAsync(window.TryGetPlatformHandle()?.Handle ?? 0);
+                        if (!window.IsVisible || mainViewModel.IsStopping || _serviceProvider == null) return;
+                        if (!license.CanUseApplication) await window.ShowLicensePromptAsync(license);
+                        else if (host.HasUnreadableState)
+                            _serviceProvider.GetRequiredService<INotificationService>().ShowWarn(
+                                LocalizationRegistry.Get("Settings.Msg_UnreadableConfiguration", AppPaths.DataDirectory));
+                        else await _serviceProvider.GetRequiredService<CliSkillPromptService>().OfferAsync();
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) { Log.Warning(ex, "初始化工作区失败"); }
+                };
+                window.Activated += async (_, _) =>
+                {
+                    try { await license.RefreshAsync(); }
+                    catch (Exception ex) { Log.Warning(ex, "刷新许可状态失败"); }
+                };
+
+                desktop.Exit += (_, _) =>
+                {
+                    bool save = mainViewModel.HasStartedTools;
+                    if (save)
                     {
-                        Log.Warning(ex, "Failed to save state on exit");
+                        try { host.CaptureForShutdown(); }
+                        catch (Exception ex) { Log.Warning(ex, "捕获退出前页面状态失败"); }
                     }
-                    if (_serviceProvider is IDisposable d)
+
+                    var provider = _serviceProvider;
+                    _serviceProvider = null;
+                    try { provider?.Dispose(); }
+                    catch (Exception ex) { Log.Warning(ex, "释放应用服务失败"); }
+
+                    // 许可检查未通过时没有打开工作区，保留此前已保存的页面。
+                    if (save)
                     {
-                        try { d.Dispose(); } catch (Exception ex) { Log.Warning(ex, "ServiceProvider dispose failed"); }
+                        try { host.SaveState(); }
+                        catch (Exception ex) { Log.Warning(ex, "保存退出状态失败"); }
                     }
-                    Log.CloseAndFlush();
                 };
             }
 
@@ -126,6 +140,7 @@ namespace FancyToolAva
             {
                 var path = Path.Combine(AppPaths.DataDirectory, "preferences.json");
                 if (!File.Exists(path)) return null;
+                if (new FileInfo(path).Length > 5 * 1024 * 1024) return null;
                 var json = File.ReadAllText(path);
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 if (doc.RootElement.TryGetProperty("Preferences", out var prefs)
@@ -140,90 +155,17 @@ namespace FancyToolAva
             return null;
         }
 
-        /// <summary>首次启动询问是否把 CLI 用法写入本机各主流 agent 的技能目录（可选附加 Qoder AGENTS.md）。</summary>
-        private async Task ShowCliSkillPromptIfNeededAsync(Window window)
-        {
-            if (_appObserveModel is null || _serviceProvider is null) return;
-            AppPreferences preferences = _appObserveModel.Preferences;
-            if (preferences.CliSkillPromptCompleted || !window.IsVisible) return;
-
-            bool zh = (I18nManager.Instance.Culture?.Name ?? CultureInfo.CurrentUICulture.Name)
-                .StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-            // Message 的 {0} 是"agent 名: 技能路径"逐行列表，{1} 是 Qoder AGENTS.md 路径。
-            string agentLines = string.Join("\n", SkillInstaller.Agents.Select(a =>
-                $"{a.Title}: {Path.Combine(SkillInstaller.UserHome, a.SkillDirectory, "SKILL.md")}"));
-            var dialog = new FAContentDialog
-            {
-                Title = LocalizationRegistry.Get("SkillPrompt.Title"),
-                Content = new SelectableTextBlock
-                {
-                    Text = LocalizationRegistry.Get("SkillPrompt.Message", agentLines, SkillInstaller.AgentsFilePath),
-                    TextWrapping = Avalonia.Media.TextWrapping.Wrap,
-                    MaxWidth = 560,
-                    Margin = new Avalonia.Thickness(20),
-                },
-                PrimaryButtonText = LocalizationRegistry.Get("SkillPrompt.Button_Skill"),
-                SecondaryButtonText = LocalizationRegistry.Get("SkillPrompt.Button_Both"),
-                CloseButtonText = LocalizationRegistry.Get("SkillPrompt.Button_NotNow"),
-                DefaultButton = FAContentDialogButton.Primary,
-            };
-
-            FAContentDialogResult result;
-            try
-            {
-                result = await dialog.ShowAsync(window);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(ex, "显示 CLI 技能安装提示失败");
-                return;
-            }
-
-            preferences.CliSkillPromptCompleted = true;
-            var notifications = _serviceProvider.GetRequiredService<INotificationService>();
-            // 主按钮：全部 agent 的技能；次按钮：技能 + Qoder AGENTS.md 受管块。
-            (bool installSkills, bool agentsMd)? choice = result switch
-            {
-                FAContentDialogResult.Primary => (true, false),
-                FAContentDialogResult.Secondary => (true, true),
-                _ => null,
-            };
-            try
-            {
-                if (choice is null)
-                {
-                    notifications.ShowInfo(LocalizationRegistry.Get("SkillPrompt.Msg_Skipped"));
-                }
-                else
-                {
-                    IReadOnlyList<SkillInstallResult> installed = await SkillInstaller.InstallAsync(
-                        agents: null, includeQoderAgentsMd: choice.Value.agentsMd, zh, force: false);
-                    List<string> changed = installed.Where(r => r.Changed).Select(r => r.Path).ToList();
-                    if (changed.Count > 0)
-                        notifications.ShowSuccess(LocalizationRegistry.Get("SkillPrompt.Msg_Installed", string.Join("\n", changed)));
-                    else
-                        notifications.ShowInfo(LocalizationRegistry.Get("SkillPrompt.Msg_UpToDate"));
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(ex, "写入 CLI 技能失败");
-                notifications.ShowError(LocalizationRegistry.Get("SkillPrompt.Msg_InstallFailed", ex.Message));
-            }
-            finally
-            {
-                try { _serviceProvider.GetRequiredService<ApplicationHostService>().SaveState(); }
-                catch (Exception ex) { Log.Warning(ex, "保存 CLI 技能提示状态失败"); }
-            }
-        }
-
         private void ConfigureServices(IServiceCollection services)
         {
             services.AddLogging(builder =>
             {
                 builder.ClearProviders();
                 builder.AddSerilog(dispose: false);
-                builder.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Trace);
+#if DEBUG
+                builder.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Debug);
+#else
+                builder.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Information);
+#endif
             });
 
             services.AddSingleton<AppObserveModel>();
@@ -232,7 +174,6 @@ namespace FancyToolAva
             services.AddSingleton<FileService>();
             services.AddSingleton<IViewStateService, ViewStateService>();
             services.AddSingleton<ApplicationHostService>();
-            services.AddSingleton<NavigationService>();
             services.AddSingleton<NavigationFactory>();
             services.AddSingleton<ILicenseService, LicenseService>();
             services.AddSingleton<LicenseViewModel>();
@@ -243,7 +184,9 @@ namespace FancyToolAva
             services.AddSingleton<IEncryptionCode, Base64Encryption>();
             services.AddSingleton<IUiDispatcher, AvaloniaUiDispatcher>();
             services.AddSingleton<INotificationService, ContentDialogNotificationService>();
-            services.AddSingleton<IDialogService, ContentDialogService>();
+            services.AddSingleton<ContentDialogService>();
+            services.AddSingleton<IDialogService>(sp => sp.GetRequiredService<ContentDialogService>());
+            services.AddSingleton<CliSkillPromptService>();
             services.AddSingleton<IFileDialogService, FileDialogService>();
             services.AddTransient<ISerialPortService, SerialPortSession>();
             services.AddSingleton<ISerialPortHub, SerialPortHub>();
@@ -259,7 +202,6 @@ namespace FancyToolAva
             services.AddSingleton<TerminalTicker>();
 
             services.AddTransient<MainWindowViewModel>();
-            services.AddTransient<HomeViewModel>();
             services.AddSingleton<SettingsViewModel>();
             services.AddTransient<SymmetricEncryptionViewModel>();
             services.AddTransient<AsymmetricEncryptionViewModel>();
