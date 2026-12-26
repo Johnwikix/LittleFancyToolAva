@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -9,7 +9,7 @@
   <Identity
     Name="SennpaiStudio.---modbus"
     Publisher="CN=CF259542-70C0-4852-9523-066A80212473"
-    Version="1.2.0.0" />
+    Version="1.3.0.0" />
 
   <Properties>
     <!-- 商店保留名：签名打包时 Microsoft.Build.AppxPackage 会校验 Properties/DisplayName
@@ -34,6 +34,10 @@
   </Resources>
 
   <Applications>
+    <!-- 命令行入口合并到主 Application 的 appExecutionAlias 扩展中（指向包根 cli\fancy-tool.exe），
+         避免第二个 Application 设置 AppListEntry="none" 触发商店 HeadlessAppBypass 拒审；
+         wapproj 的 RebaseCliPayloadToPackageRoot 把 CLI 发布输出重定位到包根 cli\
+         （入口工程的其他输出都在 FancyToolAva\ 子目录下）。 -->
     <Application Id="App"
       Executable="$targetnametoken$.exe"
       EntryPoint="$targetentrypoint$">
@@ -46,21 +50,6 @@
         <uap:DefaultTile Wide310x150Logo="Images\Wide310x150Logo.png" />
         <uap:SplashScreen Image="Images\SplashScreen.png" />
       </uap:VisualElements>
-    </Application>
-    <!-- 命令行入口不显示在开始菜单；WindowsApps 目录中的执行别名让 fancy-tool
-         自动加入 PATH，等价于安装程序写入环境变量。Executable 是包根相对路径：
-         wapproj 的 RebaseCliPayloadToPackageRoot 把 CLI 发布输出重定位到包根
-         cli\（入口工程的其他输出都在 FancyToolAva\ 子目录下）。 -->
-    <Application Id="Cli"
-      Executable="cli\fancy-tool.exe"
-      EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        AppListEntry="none"
-        DisplayName="FancyTool CLI"
-        Description="FancyTool command-line interface"
-        BackgroundColor="transparent"
-        Square150x150Logo="Images\Square150x150Logo.png"
-        Square44x44Logo="Images\Square44x44Logo.png" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias"
           Executable="cli\fancy-tool.exe"

@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-26（合并 MSIX 命令行执行别名，修复商店 HeadlessAppBypass 拒审）
+
+- `FancyToolAva.Msix/Package.appxmanifest` 将 `windows.appExecutionAlias` 扩展（`Executable="cli\fancy-tool.exe"`，`Alias="fancy-tool.exe"`）并入主 `<Application Id="App">`，移除带 `AppListEntry="none"` 的第二个 `<Application Id="Cli">`，避免 Microsoft Store 包接受验证因无外设应用缺少 `HeadlessAppBypass` 弃权而拒收。
+- `FancyToolAva.Msix/Test-Package.ps1` 同步改为校验单个 `Application Id="App"`、无 `AppListEntry="none"` 且主应用包含指向 `cli\fancy-tool.exe` 的执行别名扩展。
+- 验证：VS MSBuild 18 隔离打包 Release/x64 未签名 MSIX / MSIXBundle / MSIXUpload 成功（四份生成清单均保持单个 `App` 且扩展 `Executable="cli\fancy-tool.exe"` 未被改写），三种包均通过 `Test-Package.ps1`（545 个应用文件，含 252 个 CLI 文件）；使用临时包名与别名 `Add-AppxPackage -Register` 实测注册成功，`WindowsApps\fancy-tool-aliastest.exe --version`（退出 0）与 `--help --lang en` 正常输出，测后已卸载且原 `1.2.0.0` 开发包未受影响。未执行商店签名提交、多实例并发验证及 VS IDE 部署模式复测。
+
 ## 2026-12-23（修复视频转码性能与 HDR→SDR 色调映射）
 
 - 参照 `Dlss5TestDemo` 接管 FFmpeg 日志：在 `FFmpegNative.TryLoad` 注册 `av_log_set_callback` 并过滤级别转发至 Serilog（`AV_LOG_ERROR`），消除默认 INFO/警告刷屏（验证样本 stderr 238 → 0 行）及 WinExe 无效 stderr 触发的崩溃风险，`broken.mp4` 仍正常记录 `moov atom not found`。

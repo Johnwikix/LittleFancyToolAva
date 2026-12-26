@@ -16,7 +16,7 @@
     <ApplicationIcon>Assets\storeIcon.ico</ApplicationIcon>
     <NoWarn>$(NoWarn);NU1701;CS8767;CS8625;CS8602;CS8600;CS8604;CS0618</NoWarn>
     <PublishAot>true</PublishAot>
-    <VersionPrefix>1.1.0.0</VersionPrefix>
+    <VersionPrefix>1.3.0.0</VersionPrefix>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 

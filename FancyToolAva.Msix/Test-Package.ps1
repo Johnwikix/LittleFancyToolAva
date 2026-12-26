@@ -1,4 +1,4 @@
-# 核对本项目自建的 x64 MSIX、MSIXBundle 或 MSIXUpload。只读清单和文件，不执行、安装或签名。
+﻿# 核对本项目自建的 x64 MSIX、MSIXBundle 或 MSIXUpload。只读清单和文件，不执行、安装或签名。
 # WorkDirectory 用于顺序解开嵌套压缩包，归还文件句柄时由系统删除临时文件。
 [CmdletBinding()]
 param(
@@ -22,12 +22,15 @@ function Test-AppPayload([IO.Compression.ZipArchive]$Archive) {
         $identity.Publisher -cne $source.Package.Identity.Publisher -or $identity.ProcessorArchitecture -ne 'x64') {
         throw '包标识、发布者或架构与源清单不符。'
     }
-    $apps = $manifest.Package.Applications.Application
+    $apps = @($manifest.Package.Applications.Application)
+    if ($apps.Count -ne 1) { throw "期望仅包含单个 Application 入口，实际 $($apps.Count) 个。" }
     $gui = $apps | Where-Object Id -eq 'App'
-    $cli = $apps | Where-Object Id -eq 'Cli'
-    $alias = $cli.Extensions.Extension | Where-Object Category -eq 'windows.appExecutionAlias'
-    if ($gui.Executable -cne 'FancyToolAva\FancyToolAva.exe' -or $cli.Executable -cne 'cli\fancy-tool.exe' -or
-        $alias.Executable -cne $cli.Executable -or $alias.AppExecutionAlias.ExecutionAlias.Alias -cne 'fancy-tool.exe') {
+    if (!$gui -or $gui.VisualElements.AppListEntry -eq 'none') { throw '主应用入口缺失或被设置为无外设（AppListEntry=none）。' }
+    $alias = $gui.Extensions.Extension | Where-Object Category -eq 'windows.appExecutionAlias'
+    if ($gui.Executable -cne 'FancyToolAva\FancyToolAva.exe' -or
+        !$alias -or $alias.Executable -cne 'cli\fancy-tool.exe' -or
+        $alias.EntryPoint -cne 'Windows.FullTrustApplication' -or
+        $alias.AppExecutionAlias.ExecutionAlias.Alias -cne 'fancy-tool.exe') {
         throw '应用入口或命令行执行别名缺失或错误。'
     }
 
@@ -59,7 +62,7 @@ function Test-AppPayload([IO.Compression.ZipArchive]$Archive) {
         version = $identity.Version
         minVersions = @($manifest.Package.Dependencies.TargetDeviceFamily.MinVersion)
         gui = $gui.Executable
-        cli = $cli.Executable
+        cli = $alias.Executable
         alias = $alias.AppExecutionAlias.ExecutionAlias.Alias
         filesVerified = $payload.Count
         cliFiles = @($payload | Where-Object { $_.FullName.StartsWith('cli/') }).Count
